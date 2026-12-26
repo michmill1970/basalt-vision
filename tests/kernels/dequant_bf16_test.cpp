@@ -25,6 +25,7 @@ bool cpu_block(int type, const uint8_t* b, float* out) {
     switch (type) {
     case 2: dequantize_q4_0(b, out); return true;
     case 6: dequantize_q5_0(b, out); return true;
+    case 7: dequantize_q5_1(b, out); return true;
     case 8: dequantize_q8_0(b, out); return true;
     case 11: dequantize_q3_K(b, out); return true;
     case 12: dequantize_q4_K(b, out); return true;
@@ -59,7 +60,7 @@ int main(int argc, char** argv) {
             const int type = (int) t.type;
             if (done.count(type) || !basalt::kernels::dequant_bf16_supported(type) || t.shape.size() != 2) continue;
             int be = 0, bb = 0;
-            if (!basalt::block_geometry(t.type, be, bb)) continue;
+            if (!basalt::block_geometry(t, be, bb)) continue;
             const int64_t cols = (int64_t) t.shape[0];
             const int64_t rows = (std::min<int64_t>)(4, (int64_t) t.shape[1]);
             const int64_t row_bytes = cols / be * bb;

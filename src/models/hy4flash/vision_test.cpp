@@ -119,16 +119,78 @@ int main(int argc, char** argv) {
             i += grids[k++].rows;
         }
         check(got == c.want, (std::string("track: ") + c.name).c_str());
+        bool copied = true;
+        for (int64_t end = 0; end <= n; ++end) {
+            std::vector<uint8_t> checkpoint;
+            hy4::RopeTrack mounted;
+            copied = copied && track.save_checkpoint(end, checkpoint) &&
+                     checkpoint.size() == hy4::RopeTrack::checkpoint_bytes(end) &&
+                     mounted.restore_checkpoint(checkpoint.data(), checkpoint.size(), end);
+            hy4::RopeTrack expected = track;
+            expected.rewind(end);
+            copied = copied && mounted.size() == end && mounted.has_image() == expected.has_image() &&
+                     mounted.next() == expected.next();
+            for (int64_t i = 0; i < end; ++i) {
+                const auto a = mounted.at(i), b = expected.at(i);
+                copied = copied && a.t == b.t && a.h == b.h && a.w == b.w;
+            }
+            const auto a = mounted.push_text(), b = expected.push_text();
+            copied = copied && a.t == b.t && a.h == b.h && a.w == b.w;
+        }
+        check(copied, (std::string("checkpoint prefixes: ") + c.name).c_str());
     }
-    // a rewind drops the cells after it, a rewind into the text before a picture restores the text position
+    {
+        hy4::RopeTrack empty, restored;
+        std::vector<uint8_t> text;
+        check(empty.save_checkpoint(32, text) && restored.restore_checkpoint(text.data(), text.size(), 32) &&
+              restored.next() == 32 && !restored.has_image(), "checkpoint: implicit text positions");
+        const auto unchanged = [&] { return restored.size() == 32 && restored.next() == 32 && !restored.has_image(); };
+        check(!restored.restore_checkpoint(nullptr, text.size(), 32) && unchanged(), "checkpoint: null head is rejected");
+        check(!restored.restore_checkpoint(text.data(), text.size() - 1, 32) && unchanged(), "checkpoint: truncated head is rejected");
+        check(!restored.restore_checkpoint(text.data(), text.size(), 31) && unchanged(), "checkpoint: wrong position is rejected");
+        for (int64_t bad_first : {-2, 32, 33}) {
+            auto bad = text;
+            std::memcpy(bad.data(), &bad_first, sizeof bad_first);
+            check(!restored.restore_checkpoint(bad.data(), bad.size(), 32) && unchanged(), "checkpoint: invalid first image is rejected");
+        }
+        for (int32_t bad_axis : {-1, 9, std::numeric_limits<int32_t>::max()}) {
+            auto bad = text;
+            std::memcpy(bad.data() + sizeof(int64_t), &bad_axis, sizeof bad_axis);
+            check(!restored.restore_checkpoint(bad.data(), bad.size(), 32) && unchanged(), "checkpoint: invalid text axis is rejected");
+        }
+        check(hy4::RopeTrack::checkpoint_bytes(-1) == 0 &&
+              hy4::RopeTrack::checkpoint_bytes(std::numeric_limits<int64_t>::max()) == 0,
+              "checkpoint: out-of-range sizes are rejected");
+        check(!empty.save_checkpoint(-1, text), "checkpoint: negative position is rejected");
+        hy4::RopeTrack image;
+        image.push_row(0, 2, 0);
+        image.push_row(0, 2, 1);
+        check(image.save_checkpoint(6, text) && restored.restore_checkpoint(text.data(), text.size(), 6) &&
+              restored.has_image() && restored.next() == 6, "checkpoint: implicit text after an image");
+    }
+    // a rewind drops the cells after it, a rewind into the text before a picture restores the text position and clears has_image
     {
         hy4::RopeTrack t;
+        check(!t.has_image(), "track: empty track has no image");
         for (int i = 0; i < 3; ++i) t.push_text();
+        check(!t.has_image(), "track: text-only track has no image");
         const int32_t start = t.next();
         for (int j = 0; j < 8; ++j) t.push_row(start, 4, j);
-        check(t.next() == 7, "track: the text after a 2x3 picture");
+        check(t.next() == 7 && t.has_image(), "track: the text after a 2x3 picture");
+        t.push_text();
+        t.rewind(11);
+        check(t.has_image(), "track: rewind after image keeps has_image");
+        t.rewind(4);
+        check(t.has_image(), "track: rewind inside image keeps has_image");
         t.rewind(3);
-        check(t.size() == 3 && t.next() == 3, "track: a rewind to before the picture");
+        check(t.size() == 3 && t.next() == 3 && !t.has_image(), "track: a rewind to before the picture clears has_image");
+        t.push_row(3, 2, 0);
+        check(t.has_image(), "track: pushing an image after rewind sets has_image again");
+        t.rewind(-1);
+        check(t.size() == 0 && !t.has_image(), "track: negative rewind clears track");
+        t.push_row(0, 2, 0);
+        t.clear();
+        check(t.size() == 0 && !t.has_image(), "track: clear resets has_image");
     }
 
     // bicubic against Pillow on a real picture, up, down and mixed
@@ -138,6 +200,27 @@ int main(int argc, char** argv) {
         vision::Image pic;
         std::string err;
         check(vision::decode_image(bytes.data(), bytes.size(), pic, err) && pic.w == 930 && pic.h == 262, "the picture decodes");
+        // Transformers 5.27.1 HYV4VLImageProcessorPil with Hy4.1's processor_config.json and Pillow 12.3.0.
+        // The processor always uses bicubic. Reorder its [16,58,768] rows into the encoder's 2x2 merge
+        // groups, then round (pixel + 1) * 127.5 to bytes to ignore float rescaling roundoff.
+        hy4::ImagePlan plan;
+        if (hy4::plan_image(pic.w, pic.h, plan, err)) {
+            std::vector<float> patches;
+            hy4::image_patches(pic, plan, patches);
+            std::vector<uint8_t> values;
+            values.reserve(patches.size());
+            for (float x : patches) {
+                if (!(x >= -1 && x <= 1)) break;
+                const long byte = std::lround((x + 1) * 127.5);
+                if (std::abs(x - (byte / 127.5 - 1)) > 1e-7) break;
+                values.push_back((uint8_t) byte);
+            }
+            check(plan.gy == 16 && plan.gx == 58 && patches.size() == 16 * 58 * 768 &&
+                  values.size() == patches.size() && fnv1a(values) == 0xd0e83a22f1f57ab3ull,
+                  "Hy4.1 normalized RGB patches in merge order");
+        } else {
+            check(false, "Hy4.1 image plan");
+        }
         struct Pillow { int w, h; uint64_t hash; };
         const Pillow cases[] = {
             {465, 131, 0x825c025a110a154full}, {1860, 524, 0xd748896413c7fabaull}, {640, 288, 0xdbbb9561afe16a22ull},

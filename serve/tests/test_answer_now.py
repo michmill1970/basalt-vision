@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -15,7 +16,8 @@ from serve.engine.mock import MockEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.live import AnswerNowRefused, LiveRequests  # noqa: E402
-from serve.service import REASONING_CLOSE, Service  # noqa: E402
+from serve.service_core import REASONING_CLOSE  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -200,6 +202,17 @@ class AnswerNowServer(unittest.TestCase):
         code, b = self.answer_now({"request_id": "quecto-7"})       # afterwards: finished
         self.assertEqual((code, b["error"]["state"], b["error"]["code"]), (409, "finished", "not_thinking"))
 
+    def test_a_delivered_reply_is_finished_before_its_handler_ends(self):
+        # The handler closes the live entry only after it has written the reply; a client that asks in between hears
+        # "finished", the state the generation left, not the state the reply was in while it was written.
+        self.engine.THOUGHT = "Short. "
+        with mock.patch.object(self.httpd.router.live, "close"):     # the handler's finally has not run yet
+            code, _, _ = self.request("/v1/chat/completions", self.chat_body("/v1/chat/completions", False),
+                                      {"x-client-request-id": "late-close"})
+            self.assertEqual(code, 200)
+            code, b = self.answer_now({"request_id": "late-close"})
+        self.assertEqual((code, b["error"]["state"], b["error"]["code"]), (409, "finished", "not_thinking"))
+
     def test_a_window_that_ends_inside_a_character_goes_on_to_a_clean_point(self):
         """Asked at token 5, the first window ends at byte 8, inside the third character: the reply goes on for one more
         window and closes at byte 12, after the fourth."""
@@ -261,7 +274,7 @@ class AnswerNowServer(unittest.TestCase):
         self.assertEqual(props["basalt"], {"version": None, "capabilities": ["answer_now", "logprobs", "documents"]})
         self.assertEqual(set(props), {"default_generation_settings", "total_slots", "model_alias", "chat_template",
                                       "modalities", "models_autoload", "is_sleeping", "chat_template_caps", "basalt"})
-        self.engine.info = {"version": "0.4.0"}
+        self.svc.build = {"version": "0.4.0", "commit": "4503d9a78a"}    # the binary's --version, read once at start
         _, _, props = self.request("/props")
         self.assertEqual((props["build_info"], props["basalt"]["version"]), ("basalt 0.4.0", "0.4.0"))
         # "video" while the encoder reads video, and not when it found no FFmpeg
@@ -317,6 +330,147 @@ class LiveRegistry(unittest.TestCase):
             live.answer_now(f"r{live_module.FINISHED_KEPT}")
         self.assertEqual((e.exception.status, e.exception.state), (409, "finished"))
         self.assertEqual(live.live, {})
+
+
+class Inkling2AnswerNow(unittest.TestCase):
+    """On Inkling 2 (thinks_in_blocks), parser.state starts in "between": /v1/answer_now during the opening header
+    must see "thinking" (200), not a spurious 409 "answering", while after answer text it returns 409 "answering"."""
+
+    def test_between_before_answer_accepts_answer_now_and_after_answer_refuses(self):
+        from serve.models.inkling2 import END, END_TURN, HEADER, OWN_TOKENS, TEXT, THINK, Inkling2
+
+        FIXTURES = Path(__file__).resolve().parent / "fixtures"
+        OFFICIAL = (FIXTURES / "inkling2_chat_template.jinja").read_text(encoding="utf-8")
+
+        class InkTok(ByteTokenizer):
+            SPECIALS = list(OWN_TOKENS)
+
+        tok = InkTok()
+        dialect = Inkling2()
+        at_header, proceed = threading.Event(), threading.Event()
+        at_after_content, proceed_end = threading.Event(), threading.Event()
+        mode = {"phase": "header"}
+
+        class InkEngine(MockEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+                prompt = self.tok.decode(ids)
+                if prompt.endswith(END + HEADER) and THINK in prompt:
+                    # the wrap opened the model turn: the answer block follows the header already in the prompt
+                    seq = self.tok.encode(TEXT + "4." + END + END_TURN, parse_special=True)
+                    for t in seq[:max_new]:
+                        if cancel.is_set():
+                            return
+                        yield t
+                    return
+                if prompt.endswith(END) and THINK in prompt:
+                    seq = self.tok.encode(HEADER + TEXT + "4." + END + END_TURN, parse_special=True)
+                    for t in seq[:max_new]:
+                        if cancel.is_set():
+                            return
+                        yield t
+                    return
+                if mode["phase"] == "header":
+                    # Pause right after <|message_model|> while parser.state is still "between"
+                    yield self.tok.encode(HEADER, parse_special=True)[0]
+                    at_header.set()
+                    proceed.wait(10)
+                    rest = self.tok.encode(THINK + ("thinking " * 40) + END + HEADER + TEXT + "4." + END + END_TURN,
+                                           parse_special=True)
+                    for t in rest[:max_new - 1]:
+                        if cancel.is_set():
+                            return
+                        time.sleep(0.001)
+                        yield t
+                else:
+                    # Emit content block and pause in "between" AFTER content was emitted
+                    for t in self.tok.encode(HEADER + TEXT + "Done." + END, parse_special=True):
+                        yield t
+                    at_after_content.set()
+                    proceed_end.wait(10)
+                    yield self.tok.encode(END_TURN, parse_special=True)[0]
+
+        eng = InkEngine(tok, "x", max_context=1 << 16)
+        svc = Service(eng, tok, dialect.template(OFFICIAL), dialect=dialect, model_name="ink")
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            def post(path, body, headers=None):
+                req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                                             headers={"Content-Type": "application/json", **(headers or {})})
+                try:
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        return r.status, json.loads(r.read())
+                except urllib.error.HTTPError as e:
+                    with e:
+                        return e.code, json.loads(e.read())
+
+            # 1) Calling /v1/answer_now right after <|message_model|> ("between", before any answer) -> 200 thinking
+            out = {}
+            th = threading.Thread(target=lambda: out.setdefault("r", post("/v1/chat/completions", {
+                "model": "ink", "messages": [{"role": "user", "content": "2+2?"}], "max_tokens": 500},
+                {"x-session-id": "ink1"})), daemon=True)
+            th.start()
+            self.assertTrue(at_header.wait(10))
+            time.sleep(0.05)  # let Service.run process HEADER token and update live.state
+            code, b = post("/v1/answer_now", {}, {"x-session-id": "ink1"})
+            self.assertEqual((code, b.get("state")), (200, "thinking"), b)
+            proceed.set()
+            th.join(30)
+            self.assertEqual(out["r"][0], 200, out["r"])
+            self.assertEqual(out["r"][1]["choices"][0]["message"]["content"], "4.")
+
+            # 2) Calling /v1/answer_now in "between" AFTER content block closed -> 409 answering
+            mode["phase"] = "after_content"
+            out2 = {}
+            th2 = threading.Thread(target=lambda: out2.setdefault("r", post("/v1/chat/completions", {
+                "model": "ink", "messages": [{"role": "user", "content": "2+2?"}], "max_tokens": 500},
+                {"x-session-id": "ink2"})), daemon=True)
+            th2.start()
+            self.assertTrue(at_after_content.wait(10))
+            time.sleep(0.05)
+            code2, b2 = post("/v1/answer_now", {}, {"x-session-id": "ink2"})
+            self.assertEqual((code2, b2["error"]["state"]), (409, "answering"), b2)
+            proceed_end.set()
+            th2.join(30)
+            self.assertEqual(out2["r"][0], 200)
+        finally:
+            proceed.set()
+            proceed_end.set()
+            httpd.shutdown()
+            httpd.server_close()
+
+
+
+class AnswerNowRawCompletion(unittest.TestCase):
+    """A raw completion has no thinking to close: once its reply is out, answer now refuses it as finished."""
+
+    def test_a_delivered_completion_is_finished_before_its_handler_ends(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "hello"), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def post(path, body, headers=None):
+            req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json", **(headers or {})})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read())
+
+        try:
+            with mock.patch.object(httpd.router.live, "close"):     # the handler's finally has not run yet
+                code, _ = post("/v1/completions", {"model": "basalt", "prompt": "hi", "max_tokens": 5},
+                               {"x-client-request-id": "raw-1"})
+                self.assertEqual(code, 200)
+                code, b = post("/v1/answer_now", {"request_id": "raw-1"})
+            self.assertEqual(code, 409, b)
+            self.assertEqual((b["error"]["state"], b["error"]["code"]), ("finished", "not_thinking"))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

@@ -17,19 +17,6 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
     basalt::core::expert_pool_dispatch(&t->d, x_f, ids, weights, n_embd, k, out);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
-    // the routing trace, one record per layer: int32 layer, int32 k, k int32 ids, k float weights
-    if (t->routing != nullptr) {
-        // the dispatch advanced `d.layers` past this layer, so this layer is one below it
-        const int32_t layer_idx = (int32_t) (t->d.layers - 1);
-        if (layer_idx < 0 || layer_idx >= 48) {
-            basalt::log::warn("basalt generate", "the routing trace saw layer %d, outside 0..47", layer_idx);
-            return;
-        }
-        const int32_t rec[2] = {layer_idx, (int32_t) k};
-        std::fwrite(rec, sizeof rec, 1, t->routing);
-        std::fwrite(ids, sizeof(int32_t), (size_t) k, t->routing);
-        std::fwrite(weights, sizeof(float), (size_t) k, t->routing);
-    }
 }
 
 /// The pool for a verify window.
@@ -41,19 +28,6 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t 
     basalt::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
-    // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
-    // one record per token.  The multi dispatch fuses the router weights into the kernel and does not surface
-    // them, so records carry unit weights: the profile ranks pairs by routed frequency, which is the
-    // signal that matters; a one-shot --dump-routing run records true weights if a weighted ranking is wanted.
-    if (t->routing != nullptr && layer >= 0 && layer < 48) {
-        for (int64_t tok = 0; tok < n_tok; ++tok) {
-            const int32_t rec[2] = {(int32_t) layer, (int32_t) k};
-            std::fwrite(rec, sizeof rec, 1, t->routing);
-            std::fwrite(ids + tok * k, sizeof(int32_t), (size_t) k, t->routing);
-            static const float one[64] = {};   // k <= 64 in a verify window; zeros read as unit weights
-            std::fwrite(one, sizeof(float), (size_t) k, t->routing);
-        }
-    }
 }
 
 void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
@@ -69,12 +43,11 @@ void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t 
     drive_pool_multi(s->base, x_f, ids, n_tok, k, out, layer);
 }
 
-// A peer card as fast as the main one gets a share `f` of the hot pairs, so both cards compute routed experts every
-// layer.  Of the first `at` ranks, every pair with floor((r+1)f) > floor(rf) moves to just after that point: the
-// primary fills past them and the peer, which takes what the primary does not hold, gets them first.  Returns the
-// pairs moved; `at` and `fill` get the ranks the log names.
-size_t peer_hot_share_order(std::vector<std::pair<int32_t, int32_t>>& profile, size_t& at, size_t& fill) {
-    const double f = 0.45;
+// The peer card gets a share `f` of the hot pairs (its gpu-share), so both cards compute routed experts every layer.  Of
+// the first `at` ranks, every pair with floor((r+1)f) > floor(rf) moves to just after that point: the primary fills past
+// them and the peer, which takes what the primary does not hold, gets them first.  Returns the pairs moved; `at` and
+// `fill` get the ranks the log names.
+size_t peer_hot_share_order(std::vector<std::pair<int32_t, int32_t>>& profile, double f, size_t& at, size_t& fill) {
     at = std::min(profile.size(), (size_t) 8700);
     fill = at;
     if (at == 0) return 0;

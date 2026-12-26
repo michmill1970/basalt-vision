@@ -1,8 +1,9 @@
 // src/models/hy4flash/kernels/mla.cu - the absorbed MLA of Hy4-flash over a window or chunk of rows: the per-head Q8_0
 // products, the query and cache-row preparation, and the attention over the shared latent with a per-head sink. A row's
 // result does not depend on the other rows or on how many there are.
-#include "basalt/kernels/mqa_chunk.cuh"
+#include "basalt/kernels/mma_f16.cuh"
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "mla_rows.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -10,7 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cstdlib>
+#include <atomic>
 #include <stdexcept>
 
 namespace basalt::models::hy4flash {
@@ -19,7 +20,6 @@ namespace {
 constexpr int kThreads = 512;
 constexpr int kAttTok = 8;   // rows of one chunked-attention launch
 constexpr int kMaxChunks = 128;   // chunks of a row (8,192 cells)
-namespace mqa = basalt::kernels::mqa;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -49,7 +49,6 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 // A cache holds rows of rank + rope values as fp32, as fp16 (the BF16 reference's llama.cpp cache rounding; the latent and rope values
 // of the model stay far inside fp16's range), or as the FP8 row the flash-MLA kernels read: 512 E4M3 codes, four fp32 scales (one per
 // 128 codes), 64 BF16 rope values (656 bytes).
-constexpr int kFp8Codes = 512, kFp8ScaleOff = 512, kFp8RopeOff = 528;
 __device__ __forceinline__ uint16_t bf16_bits(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
 __device__ __forceinline__ uint16_t f16_bits(float v) { return __half_as_ushort(__float2half_rn(v)); }
 
@@ -65,10 +64,36 @@ __device__ __forceinline__ void store_cell(uint16_t* cache, size_t cell, const f
     for (int c = threadIdx.x; c < a.rank; c += blockDim.x) row[c] = f16_bits(lat[c]);
     for (int c = threadIdx.x; c < a.rope; c += blockDim.x) row[a.rank + c] = f16_bits(rp[c]);
 }
+// Each thread holds one latent. The warp or half-warp shares one scale; rope is stored separately as BF16.
+template <KvRow F>
+__device__ __forceinline__ void store_packed(uint8_t* cache, size_t cell, const float* lat, const float* rp) {
+    static_assert(kThreads == 512, "one latent value per thread");
+    using K = KvLatent<F>;
+    uint8_t* row = cache + cell * K::bytes;
+    const int c = threadIdx.x;
+    const float v = lat[c];
+    if constexpr (K::int8) {
+        const float amax = warp_max(fabsf(v));
+        const float scale = amax > 0.f ? amax / 127.f : 1.f;
+        if ((c & 31) == 0) reinterpret_cast<float*>(row + K::scales)[c / 32] = scale;
+        reinterpret_cast<int8_t*>(row)[c] = (int8_t) max(-127, min(127, __float2int_rn(v / scale)));
+    } else {
+        const uint32_t s = basalt::kernels::kv4_group_scale(basalt::kernels::kv4_amax16(v));
+        const uint32_t q = basalt::kernels::kv4_group_code(v, basalt::kernels::kv4_e4m3_value(s));
+        const uint32_t other = __shfl_xor_sync(0xffffffffu, q, 1);
+        if ((c & 1) == 0) row[c / 2] = (uint8_t) (q | (other << 4));
+        if ((c & 15) == 0) row[K::scales + c / 16] = (uint8_t) s;
+    }
+    if (c < 64) reinterpret_cast<uint16_t*>(row + K::rope)[c] = bf16_bits(rp[c]);
+    __syncthreads();
+}
+
 // vLLM's fp8_ds_mla row of the BF16 latent (concat_and_cache_ds_mla): per 128 values the scale 2^ceil(log2(max(amax / 448, 1e-4))),
 // codes = E4M3(v / scale) round to nearest, saturating; the rope values BF16. A code times its power-of-two scale is a BF16 value,
 // so the row decodes exactly. Needs a block of at least 512 threads (a quarter of them per scale).
 __device__ __forceinline__ void store_cell(uint8_t* cache, size_t cell, const float* lat, const float* rp, const MlaArgs& a, float* red) {
+    if (a.row == KvRow::Int8) return store_packed<KvRow::Int8>(cache, cell, lat, rp);
+    if (a.row == KvRow::Nvfp4) return store_packed<KvRow::Nvfp4>(cache, cell, lat, rp);
     uint8_t* row = cache + cell * kFp8RowBytes;
     const int c = threadIdx.x, g = c >> 7;
     const float v = c < kFp8Codes ? __bfloat162float(__float2bfloat16_rn(lat[c])) : 0.f;
@@ -260,7 +285,8 @@ __device__ __forceinline__ void cache_row(const float* __restrict__ kv_raw, cons
         rp[2 * i + 1] = o1;
     }
     __syncthreads();
-    store_cell(cache, (size_t) (ring ? pos % ring : pos), lat, rp, a, red);
+    const int cell = a.block_local ? t : (ring ? pos % ring : pos);
+    store_cell(cache, (size_t) cell, lat, rp, a, red);
 }
 
 // Block h < heads: the head's query row; block `heads`: the cache row. y = the token.
@@ -300,74 +326,6 @@ __global__ void __launch_bounds__(kThreads) query_kernel(const uint8_t* __restri
 }
 
 // ---- chunked attention: the shared MQA chunk stage over a window's rows ---------------------------------------------------
-// How the chunk stage reads a cache row (576 values: the latent, then the rope part; mqa_chunk.cuh has the interface).
-struct RowF32 {
-    using Raw4 = float4;
-    using Raw2 = float2;
-    using RawR = float2;
-    using Scales = mqa::NoScales;
-    static constexpr int kRowBytes = 576 * 4;
-    static __device__ __forceinline__ Scales scales(const uint8_t*) { return {}; }
-    static __device__ __forceinline__ Raw4 load4(const uint8_t* r, int i) { return reinterpret_cast<const float4*>(r)[i]; }
-    static __device__ __forceinline__ Raw2 load2(const uint8_t* r, int i) { return reinterpret_cast<const float2*>(r)[i]; }
-    static __device__ __forceinline__ RawR loadr(const uint8_t* r, int i) { return reinterpret_cast<const float2*>(r + 2048)[i]; }
-    static __device__ __forceinline__ void cvt4(const Raw4& v, const Scales&, int, float k[4]) { k[0] = v.x; k[1] = v.y; k[2] = v.z; k[3] = v.w; }
-    static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) { k[0] = v.x; k[1] = v.y; }
-    static __device__ __forceinline__ void cvtr(const RawR& v, float k[2]) { k[0] = v.x; k[1] = v.y; }
-};
-__device__ __forceinline__ void bf16x2(uint32_t v, float* k) {
-    k[0] = __uint_as_float(v << 16);
-    k[1] = __uint_as_float(v & 0xffff0000u);
-}
-__device__ __forceinline__ void f16x2(uint32_t v, float* k) {
-    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&v));
-    k[0] = f.x;
-    k[1] = f.y;
-}
-struct RowF16 {
-    using Raw4 = uint2;
-    using Raw2 = uint32_t;
-    using RawR = uint32_t;
-    using Scales = mqa::NoScales;
-    static constexpr int kRowBytes = 576 * 2;
-    static __device__ __forceinline__ Scales scales(const uint8_t*) { return {}; }
-    static __device__ __forceinline__ Raw4 load4(const uint8_t* r, int i) { return reinterpret_cast<const uint2*>(r)[i]; }
-    static __device__ __forceinline__ Raw2 load2(const uint8_t* r, int i) { return reinterpret_cast<const uint32_t*>(r)[i]; }
-    static __device__ __forceinline__ RawR loadr(const uint8_t* r, int i) { return reinterpret_cast<const uint32_t*>(r + 1024)[i]; }
-    static __device__ __forceinline__ void cvt4(const Raw4& v, const Scales&, int, float k[4]) { f16x2(v.x, k); f16x2(v.y, k + 2); }
-    static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) { f16x2(v, k); }
-    static __device__ __forceinline__ void cvtr(const RawR& v, float k[2]) { f16x2(v, k); }
-};
-// the FP8 row: a code times its group's scale (load4's j is its group: values 4 (lane + 32 j)..)
-__device__ __forceinline__ float fp8_value(uint32_t code, float scale) {
-    const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) code, __NV_E4M3);
-    return __half2float(__half(h)) * scale;
-}
-struct RowFp8 {
-    using Raw4 = uint32_t;
-    using Raw2 = uint2;   // two codes, the scale's bits
-    using RawR = uint32_t;
-    using Scales = float4;
-    static constexpr int kRowBytes = kFp8RowBytes;
-    static __device__ __forceinline__ Scales scales(const uint8_t* r) { return *reinterpret_cast<const float4*>(r + kFp8ScaleOff); }
-    static __device__ __forceinline__ Raw4 load4(const uint8_t* r, int i) { return reinterpret_cast<const uint32_t*>(r)[i]; }
-    static __device__ __forceinline__ Raw2 load2(const uint8_t* r, int i) {
-        return make_uint2(reinterpret_cast<const uint16_t*>(r)[i], __float_as_uint(reinterpret_cast<const float*>(r + kFp8ScaleOff)[i >> 6]));
-    }
-    static __device__ __forceinline__ RawR loadr(const uint8_t* r, int i) { return reinterpret_cast<const uint32_t*>(r + kFp8RopeOff)[i]; }
-    static __device__ __forceinline__ void cvt4(const Raw4& v, const Scales& s, int j, float k[4]) {
-        const float sc = j == 0 ? s.x : j == 1 ? s.y : j == 2 ? s.z : s.w;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) k[e] = fp8_value((v >> (8 * e)) & 0xffu, sc);
-    }
-    static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) {
-        const float sc = __uint_as_float(v.y);
-        k[0] = fp8_value(v.x & 0xffu, sc);
-        k[1] = fp8_value((v.x >> 8) & 0xffu, sc);
-    }
-    static __device__ __forceinline__ void cvtr(const RawR& v, float k[2]) { bf16x2(v, k); }
-};
-
 // The rows a window row attends (RowSpans): row t's j-th cell.
 __device__ __forceinline__ int span_cell(const RowSpans& r, int ring, int t, int j) {
     if (r.cells && !(r.fill && r.fill[t] > 0)) return r.cells[(size_t) t * r.cells_stride + j];
@@ -423,8 +381,8 @@ __global__ void __launch_bounds__(mqa::kThreads) attend_kernel(const float* __re
     __syncthreads();
     if (tid == 0) {
         int* cnt = counters + (size_t) t * (heads / HB) + g;
-        last = atomicAdd(cnt, 1) == n_ch - 1;
-        if (last) *cnt = 0;
+        const unsigned limit = n_ch - 1;
+        last = atomicInc(reinterpret_cast<unsigned*>(cnt), limit) == limit;
     }
     __syncthreads();
     if (!last) return;
@@ -443,21 +401,13 @@ __global__ void __launch_bounds__(mqa::kThreads) attend_kernel(const float* __re
 // fp16, accumulated in fp32, as llama.cpp's flash attention does. The softmax is a running one, the sink its first element.
 constexpr int kMmaCells = 32, kLd = 584, kPLd = 40;   // smem row strides in fp16 elements (avoid bank conflicts)
 
-__device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((uint32_t) __cvta_generic_to_shared(p)));
-}
-__device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((uint32_t) __cvta_generic_to_shared(p)));
-}
-__device__ __forceinline__ void mma16816h(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-__device__ __forceinline__ uint32_t bf2_to_h2(uint32_t v) {
-    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v));
-    const __half2 h = __float22half2_rn(f);
-    return *reinterpret_cast<const uint32_t*>(&h);
-}
+// the FP16 MMA inlines and the BF16 / FP8 -> fp16 conversions Basalt's attention kernels share (the wider inputs
+// saturate to fp16's finite range, which for these cache rows is all they can hold anyway)
+using basalt::kernels::mma_f16::bf2_to_h2;
+using basalt::kernels::mma_f16::e4m3x2_to_h2;
+using basalt::kernels::mma_f16::ldsm4;
+using basalt::kernels::mma_f16::ldsm4t;
+using basalt::kernels::mma_f16::mma16816h;
 
 // Eight values of a cell's row (chunk ch of 72) as raw words, and the same as eight fp16 values. fp16 rows: the eight values. FP8
 // rows: chunks below 64 are eight E4M3 codes then their group's scale, the rest eight BF16 rope values; a code times its
@@ -474,14 +424,37 @@ __device__ __forceinline__ uint4 fetch8(const uint8_t* cache, size_t cell, int c
     return *reinterpret_cast<const uint4*>(row + kFp8RopeOff + (ch - kFp8Codes / 8) * 16);
 }
 __device__ __forceinline__ uint4 half8(const uint16_t*, uint4 v, int) { return v; }
-__device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) {
-    const __half2 h = __hmul2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) codes, __NV_E4M3)), scale);
-    return *reinterpret_cast<const uint32_t*>(&h);
-}
 __device__ __forceinline__ uint4 half8(const uint8_t*, uint4 v, int ch) {
     if (ch >= kFp8Codes / 8) return make_uint4(bf2_to_h2(v.x), bf2_to_h2(v.y), bf2_to_h2(v.z), bf2_to_h2(v.w));
     const __half2 s = __float2half2_rn(__uint_as_float(v.z));
     return make_uint4(e4m3x2_to_h2(v.x & 0xffffu, s), e4m3x2_to_h2(v.x >> 16, s), e4m3x2_to_h2(v.y & 0xffffu, s), e4m3x2_to_h2(v.y >> 16, s));
+}
+
+template <KvRow F>
+__device__ __forceinline__ uint4 fetch8(const RowPacked<F>* cache, size_t cell, int ch) {
+    using K = KvLatent<F>;
+    const uint8_t* row = cache[cell].bytes;
+    if (ch >= 64) return reinterpret_cast<const uint4*>(row + K::rope)[ch - 64];
+    if constexpr (K::int8) {
+        const uint2 codes = reinterpret_cast<const uint2*>(row)[ch];
+        return make_uint4(codes.x, codes.y, __float_as_uint(K::scale(row, ch * 8)), 0);
+    } else {
+        return make_uint4(reinterpret_cast<const uint32_t*>(row)[ch], row[K::scales + ch / 2], 0, 0);
+    }
+}
+
+template <KvRow F>
+__device__ __forceinline__ uint4 half8(const RowPacked<F>*, uint4 v, int ch) {
+    if (ch >= 64) return make_uint4(bf2_to_h2(v.x), bf2_to_h2(v.y), bf2_to_h2(v.z), bf2_to_h2(v.w));
+    if constexpr (F == KvRow::Nvfp4) return basalt::kernels::kv4_decode8(v.x, v.y);
+    else {
+        const auto pair = [&](uint32_t q) {
+            const float s = __uint_as_float(v.z);
+            const float x = KvLatent<F>::decode(q, s), y = KvLatent<F>::decode(q >> 8, s);
+            return (uint32_t) f16_bits(x) | ((uint32_t) f16_bits(y) << 16);
+        };
+        return make_uint4(pair(v.x), pair(v.x >> 16), pair(v.y), pair(v.y >> 16));
+    }
 }
 
 // G groups of 16 heads a block share each tile of cells (the cells are the row's for every head: one load, one conversion);
@@ -638,6 +611,184 @@ __global__ void __launch_bounds__(256) attend_mma_kernel(const float* __restrict
     }
 }
 
+// 16-warp (512-thread) tensor-core attention for the FP8 cache, 32 heads a block (G = 2): a half-warp loads a cell's row
+// as 128-bit words and shares its scales by shuffle; QK and PV run on fp16 inputs with fp32 accumulation, as
+// attend_mma_kernel does, and each warp holds half the accumulators.
+__global__ void __launch_bounds__(512, 1) attend_mma_512_fp8_kernel(const float* __restrict__ qcur, const uint8_t* __restrict__ cache,
+                                                                    const int32_t* __restrict__ firsts, const int32_t* __restrict__ counts,
+                                                                    const int32_t* __restrict__ cells, int cells_stride,
+                                                                    const int32_t* __restrict__ fill, const float* __restrict__ sinks,
+                                                                    MlaArgs a, int ring, float* __restrict__ o_lat) {
+    extern __shared__ __align__(16) unsigned char smraw[];
+    constexpr int W = 576, M = 32;
+    uint16_t* qh = (uint16_t*) smraw;
+    uint16_t* ks = qh + M * kLd;
+    uint16_t* ph = ks + kMmaCells * kLd;
+    float* sp = (float*) (ph + M * kPLd);   // [2][M][32]
+    float* alpha_s = sp + 2 * M * 32;
+    float* l_s = alpha_s + M;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int t = blockIdx.y, h0 = blockIdx.x * M;
+    const int n = counts[t], first = firsts[t];
+    const int32_t* cl = cells && !(fill && fill[t] > 0) ? cells + (size_t) t * cells_stride : nullptr;
+
+    const float4* qg4 = reinterpret_cast<const float4*>(qcur + ((size_t) t * a.heads + h0) * W);
+    const float sc_q = a.scale;
+#pragma unroll
+    for (int i = tid; i < M * (W / 4); i += 512) {
+        const float4 v = qg4[i];
+        const __half2 h01 = __floats2half2_rn(v.x * sc_q, v.y * sc_q);
+        const __half2 h23 = __floats2half2_rn(v.z * sc_q, v.w * sc_q);
+        const int h = i / (W / 4), e4 = i - h * (W / 4);
+        uint2 packed = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+        *reinterpret_cast<uint2*>(qh + h * kLd + e4 * 4) = packed;
+    }
+
+    float m[2], l[2];
+    m[0] = sinks[h0 + w * 2];
+    m[1] = sinks[h0 + w * 2 + 1];
+    l[0] = 1.f;
+    l[1] = 1.f;
+    if (tid < M) l_s[tid] = 1.f;
+
+    float acc[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+
+    const int id = lane >> 3, r8 = lane & 7;
+    const int rg = w & 1;
+    const int kh = (w >> 1) & 1;
+    const int cp = w >> 2;
+    const int dq = w >> 1;
+
+    const int c_load = tid >> 4;
+    const int l16 = tid & 15;
+    const int hw_root = lane & 16;
+
+    uint4 pre0, pre1, pre_r;
+    float4 pre_s;
+    auto fetch = [&](int j0) {
+        const int tn = min(kMmaCells, n - j0);
+        const bool vc = c_load < tn;
+        const size_t cell = vc ? (size_t) (cl ? cl[j0 + c_load] : ring ? (first + j0 + c_load) % ring : first + j0 + c_load) : 0;
+        const uint8_t* row = cache + cell * kFp8RowBytes;
+        pre0 = vc ? reinterpret_cast<const uint4*>(row)[l16] : make_uint4(0, 0, 0, 0);
+        pre1 = vc ? reinterpret_cast<const uint4*>(row)[16 + l16] : make_uint4(0, 0, 0, 0);
+        pre_r = (vc && l16 < 8) ? reinterpret_cast<const uint4*>(row + kFp8RopeOff)[l16] : make_uint4(0, 0, 0, 0);
+        pre_s = (vc && l16 == 0) ? *reinterpret_cast<const float4*>(row + kFp8ScaleOff) : make_float4(0.f, 0.f, 0.f, 0.f);
+    };
+
+    auto store_ks = [&]() {
+        uint16_t* dst = ks + c_load * kLd;
+        const float sx = __shfl_sync(0xffffffffu, pre_s.x, hw_root);
+        const float sy = __shfl_sync(0xffffffffu, pre_s.y, hw_root);
+        const float sz = __shfl_sync(0xffffffffu, pre_s.z, hw_root);
+        const float sw = __shfl_sync(0xffffffffu, pre_s.w, hw_root);
+        const __half2 hsc0 = __float2half2_rn((l16 < 8) ? sx : sy);
+        const __half2 hsc1 = __float2half2_rn((l16 < 8) ? sz : sw);
+        *reinterpret_cast<uint4*>(dst + l16 * 16) = make_uint4(
+            e4m3x2_to_h2(pre0.x & 0xffffu, hsc0), e4m3x2_to_h2(pre0.x >> 16, hsc0),
+            e4m3x2_to_h2(pre0.y & 0xffffu, hsc0), e4m3x2_to_h2(pre0.y >> 16, hsc0));
+        *reinterpret_cast<uint4*>(dst + l16 * 16 + 8) = make_uint4(
+            e4m3x2_to_h2(pre0.z & 0xffffu, hsc0), e4m3x2_to_h2(pre0.z >> 16, hsc0),
+            e4m3x2_to_h2(pre0.w & 0xffffu, hsc0), e4m3x2_to_h2(pre0.w >> 16, hsc0));
+        *reinterpret_cast<uint4*>(dst + 256 + l16 * 16) = make_uint4(
+            e4m3x2_to_h2(pre1.x & 0xffffu, hsc1), e4m3x2_to_h2(pre1.x >> 16, hsc1),
+            e4m3x2_to_h2(pre1.y & 0xffffu, hsc1), e4m3x2_to_h2(pre1.y >> 16, hsc1));
+        *reinterpret_cast<uint4*>(dst + 256 + l16 * 16 + 8) = make_uint4(
+            e4m3x2_to_h2(pre1.z & 0xffffu, hsc1), e4m3x2_to_h2(pre1.z >> 16, hsc1),
+            e4m3x2_to_h2(pre1.w & 0xffffu, hsc1), e4m3x2_to_h2(pre1.w >> 16, hsc1));
+        if (l16 < 8) {
+            *reinterpret_cast<uint4*>(dst + 512 + l16 * 8) = make_uint4(
+                bf2_to_h2(pre_r.x), bf2_to_h2(pre_r.y), bf2_to_h2(pre_r.z), bf2_to_h2(pre_r.w));
+        }
+    };
+
+    fetch(0);
+    for (int j0 = 0; j0 < n; j0 += kMmaCells) {
+        const int tn = min(kMmaCells, n - j0);
+        __syncthreads();
+        store_ks();
+        __syncthreads();
+        if (j0 + kMmaCells < n) fetch(j0 + kMmaCells);
+
+        {
+            float cf[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int kk = 0; kk < 9; ++kk) {
+                const int kb = (kh * 18 + kk * 2) * 16;
+                uint32_t b[4], ah0[4], ah1[4];
+                ldsm4(b, ks + (cp * 8 + r8) * kLd + kb + id * 8);
+                ldsm4(ah0, qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kb + (id >> 1) * 8);
+                ldsm4(ah1, qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kb + 16 + (id >> 1) * 8);
+                mma16816h(cf, ah0, b[0], b[1]);
+                mma16816h(cf, ah1, b[2], b[3]);
+            }
+            const int row = rg * 16 + (lane >> 2);
+            const int col = cp * 8 + (lane & 3) * 2;
+            sp[(kh * M + row) * 32 + col] = cf[0];
+            sp[(kh * M + row) * 32 + col + 1] = cf[1];
+            sp[(kh * M + row + 8) * 32 + col] = cf[2];
+            sp[(kh * M + row + 8) * 32 + col + 1] = cf[3];
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int h = w * 2 + hh;
+            const bool valid = lane < tn;
+            const float sc = valid ? sp[h * 32 + lane] + sp[(M + h) * 32 + lane] : -INFINITY;
+            float mx = sc;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            const float nm = fmaxf(m[hh], mx);
+            const float alpha = __expf(m[hh] - nm);
+            const float p = valid ? __expf(sc - nm) : 0.f;
+            float sum = p;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            l[hh] = l[hh] * alpha + sum;
+            m[hh] = nm;
+            ph[h * kPLd + lane] = __half_as_ushort(__float2half_rn(p));
+            if (lane == 0) {
+                alpha_s[h] = alpha;
+                l_s[h] = l[hh];
+            }
+        }
+        __syncthreads();
+
+        {
+            const float a0 = alpha_s[rg * 16 + (lane >> 2)], a1 = alpha_s[rg * 16 + (lane >> 2) + 8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[j][0] *= a0; acc[j][1] *= a0;
+                acc[j][2] *= a1; acc[j][3] *= a1;
+            }
+#pragma unroll
+            for (int s2 = 0; s2 < 2; ++s2) {
+                uint32_t ah[4];
+                ldsm4(ah, ph + (rg * 16 + (id & 1) * 8 + r8) * kPLd + s2 * 16 + (id >> 1) * 8);
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) {
+                    uint32_t b[4];
+                    ldsm4t(b, ks + (s2 * 16 + (id & 1) * 8 + r8) * kLd + dq * 64 + jj * 16 + (id >> 1) * 8);
+                    mma16816h(acc[2 * jj], ah, b[0], b[1]);
+                    mma16816h(acc[2 * jj + 1], ah, b[2], b[3]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    const int row = rg * 16 + (lane >> 2);
+    const float i0 = 1.f / l_s[row], i1 = 1.f / l_s[row + 8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int dd = dq * 64 + j * 8 + (lane & 3) * 2;
+        *reinterpret_cast<float2*>(o_lat + ((size_t) t * a.heads + h0 + row) * a.rank + dd) = make_float2(acc[j][0] * i0, acc[j][1] * i0);
+        *reinterpret_cast<float2*>(o_lat + ((size_t) t * a.heads + h0 + row + 8) * a.rank + dd) = make_float2(acc[j][2] * i1, acc[j][3] * i1);
+    }
+}
+
 
 __global__ void head_major_ids_kernel(int32_t* ids, int32_t* bounds, int heads, int rows) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -648,6 +799,7 @@ __global__ void head_major_ids_kernel(int32_t* ids, int32_t* bounds, int heads, 
 template <typename C>
 void prepare_impl(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, int pos0,
                   int n_tok, int ring, float* qcur, C* cache, void* stream) {
+    if (n_tok <= 0) return;
     prepare_kernel<C><<<dim3(a.heads + 1, n_tok), kThreads, 0, (cudaStream_t) stream>>>(q, q_abs, kv_raw, kv_norm, a, pos0, ring, qcur, cache);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
@@ -656,40 +808,60 @@ template <typename C> struct RowOf;
 template <> struct RowOf<float> { using T = RowF32; };
 template <> struct RowOf<uint16_t> { using T = RowF16; };
 template <> struct RowOf<uint8_t> { using T = RowFp8; };
+template <KvRow F> struct RowOf<RowPacked<F>> { using T = RowPacked<F>; };
 
 // 16-head groups a block of the tensor-core kernel takes: 2 when the heads come in 32s
-int mma_groups(int heads) {
-    static const int force = [] { const char* e = std::getenv("HY4_MMA_GROUPS"); return e ? std::atoi(e) : 0; }();   // DIAG
-    if (force == 1 || force == 2) return heads % (16 * force) == 0 ? force : 1;
-    return heads % 32 == 0 ? 2 : 1;
-}
+int mma_groups(int heads) { return heads % 32 == 0 ? 2 : 1; }
 
 int chunks_of(int max_cells) { return std::max(1, (max_cells + mqa::kChunk - 1) / mqa::kChunk); }
 size_t counters_bytes(int heads) { return ((size_t) kAttTok * (heads / 8) * 4 + 255) & ~(size_t) 255; }
 
 int sm_count() {
-    static int sms = 0;
-    if (!sms) {
-        int dev = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    static std::atomic<int> sms[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    if (dev >= 0 && dev < 64) {
+        int v = sms[dev].load(std::memory_order_relaxed);
+        if (v > 0) return v;
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && v > 0) {
+            sms[dev].store(v, std::memory_order_relaxed);
+            return v;
+        }
+        return 0;
     }
-    return sms;
+    int v = 0;
+    return cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess ? v : 0;
 }
 
 template <typename C>
 void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok, const float* sinks, const MlaArgs& a, int ring,
                  int max_cells, void* work, float* o_lat, void* stream) {
+    if (n_tok <= 0) return;
     if (a.rank != mqa::kLatent || a.rope != 64 || a.heads % 8) throw std::invalid_argument("mla_attend: a 512 + 64 row and heads in eights");
     cudaStream_t st = (cudaStream_t) stream;
     if constexpr (!std::is_same_v<C, float>) {
         if (n_tok > kAttTok && a.heads % 16 == 0) {   // a chunk of rows; a window keeps the kernel below
             const int g = mma_groups(a.heads);
-            static bool raised[2] = {false, false};
-            if (!raised[g - 1]) {
-                if (g == 2) cudaFuncSetAttribute(attend_mma_kernel<C, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<2>());
-                else cudaFuncSetAttribute(attend_mma_kernel<C, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<1>());
-                raised[g - 1] = true;
+            static std::atomic<bool> raised[64][2];
+            int dev = 0;
+            const bool have_dev = cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64;
+            if constexpr (std::is_same_v<C, uint8_t>) {
+                if (g == 2) {
+                    if (!have_dev || !raised[dev][1].load(std::memory_order_acquire)) {
+                        const cudaError_t se = cudaFuncSetAttribute(attend_mma_512_fp8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<2>());
+                        if (have_dev && se == cudaSuccess) raised[dev][1].store(true, std::memory_order_release);
+                    }
+                    attend_mma_512_fp8_kernel<<<dim3(a.heads / 32, n_tok), 512, mma_smem<2>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,
+                                                                                                     r.fill, sinks, a, ring, o_lat);
+                    if (!stream) cudaStreamSynchronize(nullptr);
+                    return;
+                }
+            }
+            if (!have_dev || !raised[dev][g - 1].load(std::memory_order_acquire)) {
+                const cudaError_t se =
+                    g == 2 ? cudaFuncSetAttribute(attend_mma_kernel<C, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<2>())
+                           : cudaFuncSetAttribute(attend_mma_kernel<C, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<1>());
+                if (have_dev && se == cudaSuccess) raised[dev][g - 1].store(true, std::memory_order_release);
             }
             if (g == 2)
                 attend_mma_kernel<C, 2><<<dim3(a.heads / 32, n_tok), 256, mma_smem<2>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,
@@ -742,6 +914,7 @@ void query_impl(const void* w_kb, const float* q, const float* kv_raw, const flo
 }  // namespace
 
 void head_major_ids(int32_t* ids, int32_t* bounds, int heads, int rows, void* stream) {
+    if (heads <= 0 || rows < 0) return;
     const int n = std::max(heads * rows, heads + 1);
     head_major_ids_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(ids, bounds, heads, rows);
     if (!stream) cudaStreamSynchronize(nullptr);
@@ -749,6 +922,7 @@ void head_major_ids(int32_t* ids, int32_t* bounds, int heads, int rows, void* st
 
 void q8_0_heads_gemv(const void* w, const float* x, int x_head_stride, int x_tok_stride, int heads, int rows, int k, int n_tok,
                      float* y, void* stream) {
+    if (heads <= 0 || rows <= 0 || n_tok <= 0) return;
     if ((k != 512 && k != 192) || ((uintptr_t) w & 15)) throw std::invalid_argument("q8_0_heads_gemv: rows of 512 or 192, 16-byte aligned");
     const int nb = k / 32;
     const auto kern = nb == 16 ? heads_gemv_kernel<16> : heads_gemv_kernel<6>;   // v_b's rows (the latent), k_b's (the query's nope part)
@@ -795,7 +969,10 @@ void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const 
 }
 void mla_attend(const float* qcur, const uint8_t* cache, const RowSpans& r, int n_tok, const float* sinks, const MlaArgs& a, int ring,
                 int max_cells, void* work, float* o_lat, void* stream) {
-    attend_impl(qcur, cache, r, n_tok, sinks, a, ring, max_cells, work, o_lat, stream);
+    const auto run = [&](const auto* rows) { attend_impl(qcur, rows, r, n_tok, sinks, a, ring, max_cells, work, o_lat, stream); };
+    if (a.row == KvRow::Int8) run(reinterpret_cast<const RowPacked<KvRow::Int8>*>(cache));
+    else if (a.row == KvRow::Nvfp4) run(reinterpret_cast<const RowPacked<KvRow::Nvfp4>*>(cache));
+    else run(cache);
 }
 void mla_query(const void* w_kb, const float* q, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos, int n_tok,
                int ring, float* qcur, uint8_t* cache, void* stream) {

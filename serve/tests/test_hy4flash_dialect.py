@@ -35,6 +35,12 @@ def pack_template() -> str:
             .replace("should be no_think/high/max", "should be no_think/low/high/max"))
 
 
+def hy41_template() -> str:
+    """Hy4.1's template differs from the Hy4 fixture in the allowed list and its two error messages."""
+    return (OFFICIAL.replace("['max', 'high', 'no_think']", "['no_think', 'high']")
+            .replace("should be no_think/high/max", "should be no_think/high"))
+
+
 class HyTokenizer(ByteTokenizer):
     """One id per byte, and the dialect's tokens as specials."""
     SPECIALS = Tags(OFFICIAL_SUFFIX).all()
@@ -115,6 +121,21 @@ class Controls(unittest.TestCase):
         for level in ("low", "medium", "high"):
             self.assertEqual(self.prompt(reasoning_effort=level), self.head + "high" + self.tail + self.open, level)
         self.assertEqual(self.prompt(reasoning_effort="max"), self.head + "max" + self.tail + self.open)
+
+    def test_hy41_template_efforts(self):
+        self.svc.template = self.svc.dialect.template(hy41_template())
+        self.assertEqual(self.svc.supported_efforts(), ["high", "none"])
+        self.assertEqual(self.svc.default_effort(), "high")
+        high = self.head + "high" + self.tail + self.open
+        self.assertEqual(self.prompt(), high)
+        self.assertEqual(self.prompt(enable_thinking=False), self.head + "no_think" + self.tail + self.empty)
+        # It has no `max`: a client's, an uncapped budget's and the server default's all render its highest level.
+        for body in ({"reasoning_effort": "max"}, {"reasoning_effort": "xhigh"}, {"reasoning_budget": -1}):
+            msgs, tools, kwargs = openai_to_messages({"messages": self.msgs, **body})
+            self.assertEqual(self.svc.render_prompt(msgs, tools, kwargs), high, body)
+        self.svc.reasoning_effort = "max"
+        self.assertEqual(self.prompt(**self.svc.thinking_kwargs({})), high)
+        self.assertEqual(self.svc.default_effort(), "high")
 
     def test_off_is_no_think_with_an_empty_think(self):
         self.assertEqual(self.prompt(enable_thinking=False), self.head + "no_think" + self.tail + self.empty)
@@ -214,7 +235,7 @@ def calls(*items):
     return T.calls + "".join(items) + T.calls_end
 
 
-def parse(text, thinking, cuts=None, tools=None):
+def parse(text, thinking, cuts=None, tools=({"name": "ping"},)):
     """(reasoning, content, calls, streamed argument JSON per call) from feeding `text` in pieces."""
     p = Hy4Parser(T, thinking=thinking, tools=tools)
     pieces, last = [], 0
@@ -331,6 +352,36 @@ class Parse(unittest.TestCase):
         got = [e.call for e in ev if e.kind == "tool_call"]
         self.assertEqual([(c.name, c.arguments) for c in got], [("get_weather", {"city": "Oslo"})])
 
+    def test_malformed_call_block_recovers_without_stalling_or_dropping_tail(self):
+        # unexpected prose inside args or after valueless arg_key recovers to content
+        for text in (
+            T.calls + T.call + "get_weather" + T.key + "city" + T.key_end + "oops prose after key",
+            T.calls + T.call + "get_weather" + T.key + "city" + T.key_end + T.value + "Oslo" + T.value_end + "oops prose",
+            T.calls + T.call + "get_weather" + T.calls_end + "After empty calls.",
+            T.calls + T.call + "get_weather" + T.key + "unclosed" + T.calls_end + "After unclosed key.",
+        ):
+            for cuts in ([], [3, 17, 40], list(range(1, len(text)))):
+                _, content, done, _ = parse(text, False, cuts, [WEATHER])
+                self.assertEqual(done, [], (text, cuts))
+                self.assertTrue(content.endswith(("oops prose after key", "oops prose", "After empty calls.",
+                                                  "After unclosed key.")), (text, cuts, content))
+        # prose <tool_calls:...> followed by a real call block in one chunk and split
+        mixed = f"Use {T.calls} to call tools." + calls(call("ping"))
+        for cuts in ([], [10, 35], list(range(1, len(mixed)))):
+            _, content, done, _ = parse(mixed, False, cuts)
+            self.assertEqual(content, f"Use {T.calls} to call tools.", cuts)
+            self.assertEqual([c.name for c in done], ["ping"], cuts)
+        # second non-call <tool_calls:...> at EOF after an earlier call block is not dropped
+        trailing = calls(call("ping")) + f" see {T.calls}partial"
+        _, content, done, _ = parse(trailing, False)
+        self.assertEqual([c.name for c in done], ["ping"])
+        self.assertEqual(content, f" see {T.calls}partial")
+
+    def test_stream_tools_false_drops_cut_call(self):
+        p = Hy4Parser(T, thinking=False, tools=[WEATHER], stream_tools=False)
+        evs = p.feed(T.calls + T.call + "get_weather" + T.key + "city" + T.key_end + T.value + "Par") + p.finish()
+        self.assertEqual([e for e in evs if e.kind in ("tool_start", "tool_args", "tool_call")], [])
+
 
 class Registry(unittest.TestCase):
     def test_both_architecture_names_reach_the_dialect(self):
@@ -388,7 +439,7 @@ class Config(unittest.TestCase):
     def test_a_config_entry_names_it_and_its_flags(self):
         conf = self.dir / "c.json"
         conf.write_text(json.dumps({"engine": {"spec": 4, "vram-reserve-mib": 2048}, "models": [
-            {"alias": "Hy4", "model": "hy.basalt", "gpu": "auto", "max-context": 1048576}]}), encoding="utf-8")
+            {"alias": "Hy4", "model": "hy.basalt", "gpu": "all", "gpu-mode": "peer", "max-context": 1048576}]}), encoding="utf-8")
         args, _, file_words, cli_words = model_settings(build_parser(), ["--config", str(conf)])[0]
         self.assertTrue(args.model.endswith("hy.basalt"))
         words = " ".join(file_words + cli_words)
@@ -450,7 +501,26 @@ class Served(unittest.TestCase):
 
     def test_props_reports_the_caps(self):
         with urllib.request.urlopen(self.base + "/props", timeout=10) as r:
-            self.assertEqual(json.loads(r.read().decode())["chat_template_caps"], Hy4Flash.caps)
+            caps = json.loads(r.read().decode())["chat_template_caps"]
+        self.assertEqual(caps, {**Hy4Flash.caps, **self.svc.effort_caps()})
+
+    def test_non_streaming_truncated_tool_call_does_not_leak(self):
+        # cut off mid-call: non-streaming OpenAI and Anthropic must not return executable tool calls
+        self.svc.answer_room = 0     # no thinking budget: MockEngine replays from token 0 on a second pass
+        reply = f"why{T.think_end}Looking it up." + calls(call("get_weather", city="Oslo", days="2"))
+        cut = len(self.svc.tok.encode(reply[:reply.index("lo")], parse_special=True))
+        r = self.chat(max_tokens=cut)
+        self.assertEqual(r["choices"][0]["finish_reason"], "length")
+        self.assertNotIn("tool_calls", r["choices"][0]["message"])
+        req = urllib.request.Request(self.base + "/v1/messages", data=json.dumps({
+            "model": "hy", "max_tokens": cut, "stream": False,
+            "tools": [{"name": "get_weather", "input_schema": WEATHER["parameters"]}],
+            "messages": [{"role": "user", "content": "Weather in Oslo?"}]}).encode(),
+            headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            m = json.loads(resp.read().decode())
+        self.assertEqual(m["stop_reason"], "max_tokens")
+        self.assertEqual([b for b in m["content"] if b["type"] == "tool_use"], [])
 
 
 if __name__ == "__main__":

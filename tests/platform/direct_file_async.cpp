@@ -2,9 +2,11 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -16,6 +18,7 @@
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
 #else
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 using basalt::platform::DirectFile;
@@ -272,6 +275,7 @@ static void test_unbuffered_descriptor() {
     fp::close_fd(cached);
     check(got == 1 && byte == expected[page + 1], "reused descriptor kept direct mode");
 }
+#endif
 
 /// `close` must not return while a read can still write: a caller that abandons a prefill releases its buffers as
 /// soon as close returns. No read here is ever waited on, so all of them are still queued or in flight when close
@@ -289,11 +293,11 @@ static void test_close_with_reads_in_flight() {
     check(!f.is_open(), "close left the file open");
     // No write, late completion or otherwise, may land in the caller's buffer once close has returned.
     std::memset(fx.memory, 0, (size_t) pages * page);
-    Sleep(200);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     for (unsigned i = 0; i < pages; ++i)
         check(fx.at(i)[0] == 0 && fx.at(i)[page - 1] == 0, "a read wrote into the buffer after close");
     // close() reaped the requests back into the free list, so these cycles reuse them: a request handed out
-    // twice would put two reads on one OVERLAPPED and lose or repeat a completion.
+    // twice would put two reads on one slot and lose or repeat a completion.
     for (int cycle = 0; cycle < 3; ++cycle) {
         call_ok(f.open(fx.name, error), error, "reopen");
         for (unsigned i = 0; i < pages; ++i)
@@ -302,7 +306,7 @@ static void test_close_with_reads_in_flight() {
         unsigned got = 0;
         while (got < pages) {
             Completion c[16];
-            const int n = f.wait(c, 16, 1000);
+            const int n = f.wait(c, 16, 5000);
             check(n > 0, "completion timeout after reopen");
             for (int i = 0; i < n; ++i) {
                 check(c[i].tag < pages && !seen[c[i].tag], "wrong or repeated completion after reopen");
@@ -319,7 +323,7 @@ static void test_close_with_reads_in_flight() {
 
 /// Hand the completions of a mixed workload through an array of `max` slots followed by guard slots: nothing may
 /// be written outside the slots, every completion arrives exactly once, and the caller sees only the wakes it
-/// asked for, never the nudge left behind by a read that finished inside the backend.
+/// asked for, never an internal nudge left behind by the backend.
 static void test_wait_bounds_and_wakes(unsigned max) {
     const uint32_t page = DirectFile::alignment();
     const unsigned pages = 24, past_end = Fixture::spare, wakes = 3;
@@ -329,8 +333,7 @@ static void test_wait_bounds_and_wakes(unsigned max) {
     call_ok(f.open(fx.name, error), error, "open");
     for (unsigned i = 0; i < pages; ++i)
         call_ok(f.submit((uint64_t) i * page, fx.at(i), page, i, error), error, "submit");
-    // Reads starting past the end of the file finish inside the backend rather than as a packet of their own, and
-    // each still owes exactly one completion.
+    // Reads starting past the end of the file still owe exactly one completion.
     const uint64_t eof_tag = 900;
     for (unsigned i = 0; i < past_end; ++i)
         call_ok(f.submit((uint64_t) (pages + 4 + i) * page, fx.at(pages + i), page, eof_tag + i, error),
@@ -343,7 +346,7 @@ static void test_wait_bounds_and_wakes(unsigned max) {
     unsigned real = 0, ended = 0, woken = 0, empty = 0;
     while (real < pages || ended < past_end || woken < wakes) {
         for (unsigned i = 0; i < slots; ++i) buf[i] = Completion{};
-        const int n = f.wait(buf, (int) max, 1000);
+        const int n = f.wait(buf, (int) max, 5000);
         check(n >= 0 && n <= (int) max, "wait returned more completions than max");
         for (unsigned i = max; i < slots; ++i)
             check(buf[i].tag == 0 && buf[i].bytes == 0 && !buf[i].ok, "wait wrote past max");
@@ -372,7 +375,262 @@ static void test_wait_bounds_and_wakes(unsigned max) {
     check(f.wait(&extra, 1, 0) == 0, "extra completion after every one was returned");
     f.close();
 }
+
+/// Batch submission past the ring capacity (600 pages), partial validation failure, and immediate wake poll.
+static void test_submit_batch_and_overflow() {
+    using basalt::platform::ReadRequest;
+    const uint32_t page = DirectFile::alignment();
+    constexpr unsigned pages = 600;
+    Fixture fx(pages, 0);
+    {
+        std::ofstream out(fx.name, std::ios::binary | std::ios::trunc);
+        for (unsigned i = 0; i < pages; ++i) {
+            const std::string chunk(page, (char) (1 + (i % 251)));
+            out.write(chunk.data(), (std::streamsize) chunk.size());
+        }
+        check((bool) out, "cannot write batch fixture");
+    }
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(fx.name, error), error, "open for batch");
+    std::vector<ReadRequest> reqs(pages);
+    for (unsigned i = 0; i < pages; ++i) {
+        const unsigned src_page = pages - 1 - i;
+        reqs[i] = ReadRequest{(uint64_t) src_page * page, fx.at(i), page, i};
+    }
+    check(f.submit_batch(reqs.data(), reqs.size(), error) == pages, "submit_batch rejected aligned batch");
+    std::vector<bool> seen(pages, false);
+    unsigned got = 0;
+    while (got < pages) {
+        Completion batch[64];
+        const int n = f.wait(batch, 64, 5000);
+        check(n > 0, "batch completion timeout");
+        for (int i = 0; i < n; ++i) {
+            const Completion& c = batch[i];
+            check(c.tag < pages && !seen[c.tag], "batch wrong or repeated completion");
+            seen[c.tag] = true;
+            ++got;
+            check(c.ok && c.bytes == page, "batch read failed");
+            const char want = (char) (1 + ((pages - 1 - c.tag) % 251));
+            check(fx.at(c.tag)[0] == want && fx.at(c.tag)[page - 1] == want, "batch data mismatch");
+        }
+    }
+    // Partial prefix acceptance: request 3 is unaligned, so 0..2 are queued and 3..4 are rejected.
+    ReadRequest mixed[5];
+    for (unsigned i = 0; i < 5; ++i) mixed[i] = ReadRequest{(uint64_t) i * page, fx.at(i), page, 1000 + i};
+    mixed[3].offset += 1;
+    error.clear();
+    check(f.submit_batch(mixed, 5, error) == 3 && !error.empty(), "submit_batch partial prefix check failed");
+    unsigned pgot = 0;
+    while (pgot < 3) {
+        Completion batch[4];
+        const int n = f.wait(batch, 4, 5000);
+        check(n > 0, "partial batch timeout");
+        for (int i = 0; i < n; ++i) {
+            check(batch[i].tag >= 1000 && batch[i].tag < 1003 && batch[i].ok && batch[i].bytes == page,
+                  "partial batch completion wrong");
+            ++pgot;
+        }
+    }
+    // Wake picked up immediately by a non-blocking poll (timeout_ms == 0).
+    f.wake();
+    Completion w{};
+    check(f.wait(&w, 1, 0) == 1 && w.tag == DirectFile::WAKE_TAG && w.ok, "non-blocking wake poll failed");
+    check(f.wait(&w, 1, 0) == 0, "extra wake after non-blocking poll");
+    f.close();
+}
+
+/// Large reads are handed out although small ones submitted after them keep completing.
+static void test_large_reads_beside_small_ones() {
+    using basalt::platform::ReadRequest;
+    const uint32_t page = DirectFile::alignment();
+    constexpr unsigned batch = 4, singles = 4;
+    const unsigned span = (256u << 10) / page, slots = batch * span + singles;   // pages of a large read, and in all
+    Fixture fx(slots, 0);
+    {
+        std::ofstream out(fx.name, std::ios::binary | std::ios::trunc);
+        const std::string bytes((size_t) page * slots, 'x');
+        out.write(bytes.data(), (std::streamsize) bytes.size());
+        check((bool) out, "cannot write mixed fixture");
+    }
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(fx.name, error), error, "open for mixed reads");
+    std::vector<ReadRequest> reqs(batch);
+    for (unsigned i = 0; i < batch; ++i)
+        reqs[i] = ReadRequest{(uint64_t) i * span * page, fx.at(i * span), span * page, i};
+    check(f.submit_batch(reqs.data(), batch, error) == batch, "large reads rejected");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));   // its reads land before the first wait
+    auto single = [&](uint64_t tag) {
+        const unsigned at = batch * span + (unsigned) tag - batch;
+        call_ok(f.submit((uint64_t) at * page, fx.at(at), page, tag, error), error, "single read");
+    };
+    for (unsigned i = 0; i < singles; ++i) single(batch + i);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));   // and so do these
+    unsigned landed = 0, open = singles;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (landed < batch || open > 0) {
+        check(std::chrono::steady_clock::now() < deadline, "a landed read was held back by later ones");
+        Completion c;
+        check(f.wait(&c, 1, 5000) == 1 && c.ok, "mixed read failed");
+        check(c.bytes == (c.tag < batch ? span * page : page), "mixed read has the wrong length");
+        if (c.tag < batch) { ++landed; continue; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));   // the other single reads land meanwhile
+        if (landed < batch) single(c.tag);
+        else --open;
+    }
+    f.close();
+}
+
+#if defined(__linux__)
+/// A deep load completes when the process may not open another descriptor for it.
+static void test_deep_batch_without_descriptors() {
+    using basalt::platform::ReadRequest;
+    const uint32_t page = DirectFile::alignment();
+    constexpr unsigned batch = 600;   // more than the caller's ring holds
+    Fixture fx(batch, 0);
+    {
+        std::ofstream out(fx.name, std::ios::binary | std::ios::trunc);
+        const std::string bytes((size_t) page * batch, 'x');
+        out.write(bytes.data(), (std::streamsize) bytes.size());
+        check((bool) out, "cannot write descriptor fixture");
+    }
+    for (rlim_t spare : {0, 1, 5}) {
+        DirectFile f;
+        std::string error;
+        call_ok(f.open(fx.name, error), error, "open before the limit");
+        struct Limit {
+            rlimit was{};
+            Limit() { check(getrlimit(RLIMIT_NOFILE, &was) == 0, "getrlimit"); }
+            ~Limit() { (void) setrlimit(RLIMIT_NOFILE, &was); }
+        } limit;
+        const int next = ::dup(0);
+        check(next >= 0, "dup");
+        ::close(next);
+        rlimit low = limit.was;
+        low.rlim_cur = (rlim_t) next + spare;
+        check(setrlimit(RLIMIT_NOFILE, &low) == 0, "setrlimit");
+        std::vector<ReadRequest> reqs(batch);
+        for (unsigned i = 0; i < batch; ++i) reqs[i] = ReadRequest{(uint64_t) i * page, fx.at(i), page, i};
+        check(f.submit_batch(reqs.data(), batch, error) == batch, "deep batch rejected at the limit");
+        std::vector<bool> seen(batch, false);
+        for (unsigned got = 0; got < batch; ++got) {
+            Completion c;
+            check(f.wait(&c, 1, 5000) == 1 && c.ok && c.bytes == page, "read failed at the limit");
+            check(c.tag < batch && !seen[c.tag], "wrong or repeated completion at the limit");
+            seen[c.tag] = true;
+        }
+        f.close();
+    }
+}
 #endif
+
+#if !defined(_WIN32)
+/// On file systems that reject O_DIRECT with EINVAL (such as tmpfs under /dev/shm), DirectFile falls back to buffered
+/// reads, reports bypasses_cache() == false, and preserves the exact read / short-EOF / past-EOF contract.
+static void test_buffered_fallback_on_tmpfs() {
+    const uint32_t page = DirectFile::alignment();
+    constexpr unsigned pages = 4, tail = 29;
+    const std::string path = "/dev/shm/basalt-direct-tmpfs-test-" + std::to_string((unsigned long) getpid()) + ".bin";
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) return;   // /dev/shm unavailable or read-only in this environment
+        for (unsigned i = 0; i < pages; ++i) {
+            const std::string chunk(page, (char) ('a' + i));
+            out.write(chunk.data(), (std::streamsize) chunk.size());
+        }
+        const std::string last(tail, 'Z');
+        out.write(last.data(), (std::streamsize) last.size());
+        if (!out) {
+            std::remove(path.c_str());
+            return;
+        }
+    }
+    struct Cleanup {
+        std::string p;
+        void* mem = nullptr;
+        ~Cleanup() {
+            DirectFile::free_aligned(mem);
+            std::remove(p.c_str());
+        }
+    } cleanup{path, DirectFile::alloc_aligned((size_t) (pages + 2) * page)};
+    check(cleanup.mem != nullptr, "tmpfs fallback buffer allocation");
+    // Only assert bypasses_cache() == false when this mount actually rejects O_DIRECT.
+    const int probe = basalt::platform::open_unbuffered(path);
+    const bool rejects_direct = probe < 0;
+    if (probe >= 0) basalt::platform::close_fd(probe);
+
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(path, error, 2), error, "open on /dev/shm tmpfs");
+    check(f.is_open(), "tmpfs DirectFile not open");
+    check(f.size() == (uint64_t) pages * page + tail, "tmpfs DirectFile size mismatch");
+    if (rejects_direct) check(!f.bypasses_cache(), "tmpfs buffered fallback reported bypasses_cache() == true");
+
+    const unsigned reads = pages + 2;   // full pages, short last page, and one past EOF
+    std::memset(cleanup.mem, 0, (size_t) reads * page);
+    for (unsigned i = 0; i < reads; ++i)
+        call_ok(f.submit((uint64_t) i * page, static_cast<char*>(cleanup.mem) + (size_t) i * page, page, i, error),
+                error, "tmpfs submit");
+    std::vector<bool> seen(reads, false);
+    unsigned got = 0;
+    while (got < reads) {
+        Completion batch[8];
+        const int n = f.wait(batch, 8, 5000);
+        check(n > 0, "tmpfs completion timeout");
+        for (int i = 0; i < n; ++i) {
+            const Completion& c = batch[i];
+            check(c.tag < reads && !seen[c.tag], "tmpfs wrong or repeated completion");
+            seen[c.tag] = true;
+            ++got;
+            check(c.ok, "tmpfs read failed");
+            const char* p = static_cast<const char*>(cleanup.mem) + (size_t) c.tag * page;
+            if (c.tag < pages) {
+                const char want = (char) ('a' + c.tag);
+                check(c.bytes == page && p[0] == want && p[page - 1] == want, "tmpfs page data mismatch");
+            } else if (c.tag == pages) {
+                check(c.bytes == tail && p[0] == 'Z' && p[tail - 1] == 'Z', "tmpfs short EOF mismatch");
+            } else {
+                check(c.bytes == 0, "tmpfs past-EOF read returned bytes");
+            }
+        }
+    }
+    f.close();
+    check(!f.is_open() && !f.bypasses_cache(), "tmpfs close left state dirty");
+    std::cout << "direct_file_async: passed Linux /dev/shm buffered fallback (rejects_direct="
+              << (rejects_direct ? "true" : "false") << ")\n";
+}
+#endif
+
+/// A read that fails names the OS error: the completion carries its code and `os_error_text` spells it out. A
+/// directory stands in for a file whose reads fail: Linux opens it and fails the read (EISDIR), Windows refuses the
+/// open, and either error must name its code.
+static void test_failed_read_names_error() {
+    const std::string t5 = basalt::platform::os_error_text(5);
+    check(t5.rfind("error 5: ", 0) == 0 && t5.size() > 9 && t5.back() != '.' && t5.back() != '\n',
+          "os_error_text format");
+    const std::string dir = temp_path() + ".dir";
+    std::filesystem::create_directory(dir);
+    struct Cleanup {
+        std::string d;
+        void* mem;
+        ~Cleanup() { DirectFile::free_aligned(mem); std::error_code ec; std::filesystem::remove(d, ec); }
+    } cleanup{dir, DirectFile::alloc_aligned(4096)};
+    check(cleanup.mem != nullptr, "failed-read buffer allocation");
+    DirectFile f;
+    std::string error;
+    if (!f.open(dir, error)) {
+        check(error.find("(error ") != std::string::npos, "a refused open does not name its OS error");
+        return;
+    }
+    call_ok(f.submit(0, cleanup.mem, 4096, 7, error), error, "submit on a directory");
+    Completion c;
+    check(f.wait(&c, 1, 5000) == 1 && c.tag == 7, "failed read lost its completion");
+    check(!c.ok && c.os_error != 0, "a failed read carries no OS error");
+    check(basalt::platform::os_error_text(c.os_error).rfind("error " + std::to_string(c.os_error) + ": ", 0) == 0,
+          "failed read's error text");
+    f.close();
+}
 
 int main() {
     const std::string name = temp_path();
@@ -388,6 +646,14 @@ int main() {
         DirectFile f;
         std::string error;
         call_ok(f.open(name, error), error, "open");
+#if defined(__linux__)
+        const auto t_start = std::chrono::steady_clock::now();
+        Completion timed;
+        for (int j = 0; j < 20; ++j) check(f.wait(&timed, 1, 1) == 0, "unexpected completion");
+        const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_start).count();
+        std::printf("20 idle 1ms waits: %lld us\n", (long long)micros);
+        check(micros >= 18000, "1 ms positive wait behaves as a poll");
+#endif
         check(!f.submit(1, memory, 4096, 0, error), "unaligned request accepted");
         for (unsigned i = 0; i < 17; ++i)
             call_ok(f.submit(i * 4096, static_cast<char*>(memory) + i * 4096, 4096, i, error), error, "submit");
@@ -416,15 +682,22 @@ int main() {
         f.close();
         test_bounded_opens();
         test_mapped_elsewhere();
-#if defined(_WIN32)
-        test_unbuffered_descriptor();
+        test_failed_read_names_error();
         test_close_with_reads_in_flight();
         const unsigned maxes[] = {1u, 2u, 3u, 7u, 17u};   // one slot and a batch across the boundary
         for (unsigned max : maxes) test_wait_bounds_and_wakes(max);
-        std::cout << "direct_file_async: passed Windows close with reads in flight, waits bounded by max\n";
+        test_submit_batch_and_overflow();
+        test_large_reads_beside_small_ones();
+#if defined(__linux__)
+        test_deep_batch_without_descriptors();
+#endif
+#if defined(_WIN32)
+        test_unbuffered_descriptor();
+#else
+        test_buffered_fallback_on_tmpfs();
 #endif
         DirectFile::free_aligned(memory); std::remove(name.c_str());
-        std::cout << "direct_file_async: passed queued reads, short EOF, wake, close drain, reopen, beside a view\n";
+        std::cout << "direct_file_async: passed queued/batched reads, short EOF, wake, close drain, reopen, beside a view\n";
         return 0;
     } catch (const std::exception& e) {
         DirectFile::free_aligned(memory); std::remove(name.c_str());

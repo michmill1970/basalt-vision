@@ -1,6 +1,7 @@
 """Tests for checkpoint.py on small synthetic safetensors files.
 
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint.py'"""
+import hashlib
 import json
 import struct
 import sys
@@ -14,6 +15,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checkpoint as C  # noqa: E402
 import model_sections as S  # noqa: E402
+
+try:
+    import regex  # noqa: F401
+except ImportError:      # the converter's tokenizer (tools/tokenizer.py) needs the regex package
+    regex = None
+# a conversion that writes the pack's tokenizer needs regex (uv.lock): skipped without it
+needs_regex = unittest.skipUnless(regex is not None, "needs the regex package (the converter's tokenizer; uv.lock)")
 
 E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6]
 
@@ -105,6 +113,38 @@ class Nvfp4RepackTest(unittest.TestCase):
 
 
 GDN = 2 * S.GDN_K_HEADS * S.GDN_HEAD + S.GDN_V_HEADS * S.GDN_HEAD      # q, k, then the value channels
+
+
+class CheckpointMtpHashTest(unittest.TestCase):
+    def test_hash_tracks_tensor_bytes_and_matches_the_manifest_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.json").write_text(json.dumps({
+                "text_config": {"hidden_size": 8, "moe_intermediate_size": 4, "num_experts": 1},
+            }), encoding="utf-8")
+            shard = root / "model-00001-of-00001.safetensors"
+            norm = "mtp.hyper_connection_mixer.hc_norm.weight"
+            tensors = {
+                norm: ("BF16", (8,), b"\0" * 16),
+                "mtp.layers.0.mlp.experts.gate_up_proj": ("BF16", (1, 8, 8), b"\0" * 128),
+                "mtp.layers.0.mlp.experts.down_proj": ("BF16", (1, 8, 4), b"\0" * 64),
+                "model.norm.weight": ("BF16", (8,), b"\0" * 16),
+            }
+            write_safetensors(shard, tensors)
+            before = C.CheckpointMtp(C.Checkpoint(root)).source_sha256()
+            tensors[norm] = ("BF16", (8,), bytes(range(16)))
+            write_safetensors(shard, tensors)
+            updated = C.CheckpointMtp(C.Checkpoint(root)).source_sha256()
+            self.assertNotEqual(before, updated)
+
+            manifest = [{"name": name, "sha256": hashlib.sha256(raw).hexdigest()}
+                        for name, (_, _, raw) in tensors.items() if name.startswith("mtp.")]
+            (root / "mtp-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(updated, S.Mtp(root).source_sha256())
+
+            tensors["model.norm.weight"] = ("BF16", (8,), b"\1" * 16)
+            write_safetensors(shard, dict(reversed(list(tensors.items()))))
+            self.assertEqual(updated, C.CheckpointMtp(C.Checkpoint(root)).source_sha256())
 
 
 class CheckpointDenseTest(unittest.TestCase):
@@ -285,6 +325,47 @@ class QuantizedSourceTest(unittest.TestCase):
             C.CheckpointDense(C.Checkpoint(self.d), require_complete=False)
 
 
+class Fp8ScaleDialectsTest(unittest.TestCase):
+    """E4M3 projections with a per-tensor or a per-output-channel weight_scale, stored as F32 or BF16 (llm-compressor):
+    the values are the codes times their scale, rounded once into the engine form."""
+
+    def build(self, scale_dt, per_channel):
+        rng = np.random.default_rng(11)
+        rows, cols = 48 * S.GDN_HEAD, 256
+        codes = rng.integers(0, 0x7F, size=(rows, cols), dtype=np.uint8)
+        n = rows if per_channel else 1
+        sc = np.exp2(rng.integers(-9, -5, size=n).astype(np.float32))     # a power of two is exact in BF16
+        raw = sc.tobytes() if scale_dt == "F32" else bf16(sc).tobytes()
+        shape = (rows, 1) if per_channel else ()
+        L = "model.language_model.layers.0.linear_attn.in_proj_z"
+        small_checkpoint(self.d, {L + ".weight": ("F8_E4M3", (rows, cols), codes.tobytes()),
+                                  L + ".weight_scale": (scale_dt, shape, raw)})
+        return S.fp8_e4m3_table()[codes] * (sc.reshape(rows, 1) if per_channel else sc[0])
+
+    def check(self, scale_dt, per_channel):
+        import multiprocessing
+        with tempfile.TemporaryDirectory() as tmp:
+            self.d = Path(tmp)
+            v = self.build(scale_dt, per_channel)
+            dn = C.CheckpointDense(C.Checkpoint(self.d), q6k=True, require_complete=False)
+            with multiprocessing.Pool(2) as pool:
+                got = b"".join(dn.chunks("blk.0.attn_gate.weight", pool))
+            self.assertEqual(got, S.q6_k(v[S.gdn_index(48 * S.GDN_HEAD, 0)].reshape(-1)))
+            self.assertIn(scale_dt, dn.sources["blk.0.attn_gate.weight"])
+
+    def test_per_tensor_f32(self):
+        self.check("F32", False)
+
+    def test_per_tensor_bf16(self):
+        self.check("BF16", False)
+
+    def test_per_channel_f32(self):
+        self.check("F32", True)
+
+    def test_per_channel_bf16(self):
+        self.check("BF16", True)
+
+
 GDN_CFG = {"text_config": {"linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_key_head_dim": 128,
                            "linear_value_head_dim": 128, "indexer_n_heads": 4, "indexer_head_dim": 128}}
 
@@ -353,6 +434,14 @@ class UnexpectedTensorTest(unittest.TestCase):
             C.Checkpoint(self.build(other={"lm_head.weight": ("BF16", (2,), bytes(4))}))
         ok = {"model.language_model.layers.0.ple.ple_embedding.layer_multipliers": ("I64", (1,), bytes(8))}
         C.Checkpoint(self.build(other=ok))
+        hc = {
+            "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight": ("BF16", (4,), bytes(8)),
+            "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": ("BF16", (2, 4), bytes(16)),
+            "model.language_model.hyper_connection_mixer.hc_norm.weight": ("BF16", (4,), bytes(8)),
+        }
+        ck = C.Checkpoint(self.build(other=hc))
+        for k in hc:
+            self.assertIn(k, ck.order)
 
 
 class CompleteSetTest(unittest.TestCase):
@@ -416,6 +505,27 @@ class CompleteSetTest(unittest.TestCase):
         with self.assertRaisesRegex(S.ConvertError, "2 layers"):
             C.CheckpointDense(C.Checkpoint(d))
 
+    def test_hyper_connection_side_file_is_read_and_unknown_name_fails_closed(self):
+        all_t = self.tensors()
+        hc_keys = {k for k in all_t if "hyper_connection" in k}
+        self.assertTrue(hc_keys)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        small_checkpoint(d, {k: v for k, v in all_t.items() if k not in hc_keys}, self.CFG)
+        side = d / "model-00001-weights.safetensors"
+        write_safetensors(side, {k: all_t[k] for k in hc_keys})
+        ck = C.Checkpoint(d)
+        dn = C.CheckpointDense(ck)
+        self.assertIn("output_hc_norm.weight", dn.tensors)
+        self.assertIn("blk.0.hc_attn_norm.weight", dn.tensors)
+        self.assertIn("blk.0.hc_ffn_down.weight", dn.tensors)
+        self.assertEqual(ck.t[dn.tensors["blk.0.hc_attn_norm.weight"].src][0], side)
+        write_safetensors(side, {**{k: all_t[k] for k in hc_keys},
+                                 "model.language_model.layers.0.attn_hyper_connection.bogus": ("BF16", (64,), bytes(128))})
+        with self.assertRaisesRegex(S.ConvertError, "no GGUF counterpart.*attn_hyper_connection\\.bogus"):
+            C.CheckpointDense(C.Checkpoint(d))
+
 
 class TruncationTest(unittest.TestCase):
     def test_short_file_is_refused(self):
@@ -464,6 +574,44 @@ class TokenizerKvTest(unittest.TestCase):
             (d / "tokenizer.json").write_text(json.dumps(tj))
             with self.assertRaises(S.ConvertError):
                 C.tokenizer_kv(C.Checkpoint(d))
+
+    def test_split_resaved_by_transformers(self):
+        """The split of transformers' Qwen2Tokenizer converts only for qwen3_5, with the model's own in the config."""
+        own = C.QWEN35_HF_SPLIT
+        generic = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*"
+                   r"|\s*[\r\n]+|\s+(?!\S)|\s+")
+
+        def kv(splits, config, model_type="qwen3_5_text", split={}, byte_level={}):
+            with tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                (d / "tokenizer.json").write_text(json.dumps({
+                    "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": [["a", "b"]]},
+                    "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                        *({"type": "Split", "pattern": {"Regex": s}, "behavior": "Isolated", "invert": False, **split}
+                          for s in splits),
+                        {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False,
+                         **byte_level}]}}))
+                (d / "tokenizer_config.json").write_text(json.dumps(config))
+                (d / "config.json").write_text(json.dumps({"text_config": {"model_type": model_type, "vocab_size": 3}}))
+                (d / "model-00001-of-00001.safetensors").write_bytes(struct.pack("<Q", 2) + b"{}")
+                return C.tokenizer_kv(C.Checkpoint(d))
+
+        self.assertEqual(kv([generic], {"pretokenize_regex": own}), kv([own], {}))
+        with self.assertRaisesRegex(S.ConvertError, "the pre-tokenizer is not the qwen35 split"):
+            kv([generic], {"pretokenize_regex": own}, "qwen4_moe_text")   # its ignore_merges is lost in the same save
+        for splits, config in (([generic], {}), ([generic], {"pretokenize_regex": generic}),
+                               ([generic], {"pretokenize_regex": r"\s+"}), ([r"\s+"], {"pretokenize_regex": own}),
+                               ([], {"pretokenize_regex": own}), ([generic, r"\s+"], {"pretokenize_regex": own})):
+            with self.subTest(splits=splits, config=config):
+                with self.assertRaisesRegex(S.ConvertError, "the pre-tokenizer is not the qwen35 split"):
+                    kv(splits, config)
+        # a step the engine does not run would change the ids without a word; trim_offsets moves offsets only
+        self.assertEqual(kv([generic], {"pretokenize_regex": own}, byte_level={"trim_offsets": False}), kv([own], {}))
+        for step in ({"byte_level": {"add_prefix_space": True}}, {"byte_level": {"use_regex": True}},
+                     {"split": {"behavior": "Removed"}}, {"split": {"invert": True}}):
+            with self.subTest(step=step):
+                with self.assertRaisesRegex(S.ConvertError, "the pre-tokenizer is not the qwen35 split"):
+                    kv([generic], {"pretokenize_regex": own}, **step)
 
 
 def csf_encode(scales: np.ndarray):
@@ -680,7 +828,7 @@ class PleNvfp4Test(unittest.TestCase):
         (self.d / "config.json").write_text("{}")
 
     def test_rows_from_both_files(self):
-        ple = C.ple_table(C.Checkpoint(self.d))
+        ple = C.ple_table(C.Checkpoint(self.d), S.PLE_DIM)
         self.assertIsInstance(ple, C.PleNvfp4)
         self.assertEqual((ple.rows, ple.nbytes), (8, 8 * 170))
         self.assertEqual([p.name for p in ple.paths], ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"])
@@ -700,7 +848,7 @@ class PleNvfp4Test(unittest.TestCase):
         raw = bytearray(p.read_bytes())
         raw[base + head[self.STEM + "shard_1.weight_scale"]["data_offsets"][0]] |= 0x80
         p.write_bytes(bytes(raw))
-        ple = C.ple_table(C.Checkpoint(self.d))
+        ple = C.ple_table(C.Checkpoint(self.d), S.PLE_DIM)
         with self.assertRaisesRegex(S.ConvertError, "sign bit"):
             for j in ple.jobs():
                 C._ple_nvfp4_job(j)
@@ -710,10 +858,24 @@ class PleNvfp4Test(unittest.TestCase):
             d = Path(tmp)
             small_checkpoint(d, {self.STEM + "weight_scale": ("BF16", (1,), np.array([0x3C23], "<u2").tobytes()),
                                  self.STEM + "shard_0.weight": ("F8_E4M3", (2, S.PLE_DIM), bytes(2 * S.PLE_DIM))})
-            ple = C.ple_table(C.Checkpoint(d))
+            ple = C.ple_table(C.Checkpoint(d), S.PLE_DIM)
             self.assertIsInstance(ple, S.PleFp8)
             self.assertEqual(ple.paths, [d / "model-00001-of-00001.safetensors"])
             self.assertEqual(ple.conversion["src_type"], "F8_E4M3")
+
+    def test_fp8_table_scale_may_be_a_scalar(self):
+        """One scale value as shape [1] or as a 0-d scalar []; more than one value is refused."""
+        for shape, ok in (((), True), ((2,), False)):
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                n = int(np.prod(shape))
+                small_checkpoint(d, {self.STEM + "weight_scale": ("F32", shape, np.full(n, 0.005126953125, np.float32).tobytes()),
+                                     self.STEM + "shard_0.weight": ("F8_E4M3", (2, S.PLE_DIM), bytes(2 * S.PLE_DIM))})
+                if ok:
+                    self.assertIsInstance(C.ple_table(C.Checkpoint(d), S.PLE_DIM), S.PleFp8)
+                else:
+                    with self.assertRaisesRegex(S.ConvertError, "not one BF16 or F32 value"):
+                        C.ple_table(C.Checkpoint(d), S.PLE_DIM)
 
 
 if __name__ == "__main__":

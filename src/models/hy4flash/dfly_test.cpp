@@ -2,9 +2,11 @@
 // (the real checkpoint's shapes), the source row, the draft loop, the flags, and the exactness of verification: whatever
 // drafts a window holds, the stream equals plain decoding's, greedy or drawn, against a fake target.
 #include "models/hy4flash/dfly.hpp"
+#include "models/hy4flash/engram.hpp"
 
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
+#include "model_file_fixture.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -107,6 +109,42 @@ bool parse(const std::string& text, DflyPack& out, std::string& err, uint64_t se
     return parse_dfly_meta(j, sec, out, err);
 }
 
+void test_logit_correction_record() {
+    auto tensors = real_tensors(5);
+    for (const char* suffix : {"hidden_norm.weight", "embed_norm.weight", "gate_proj.weight", "up_proj.weight"}) {
+        const std::string name = std::string("hidden_correction.") + suffix;
+        tensors[std::string("logit_correction.") + suffix] = tensors.at(name);
+        tensors.erase(name);
+    }
+    tensors.erase("hidden_correction.down_proj.weight");
+    tensors["mtp_fusion.gate1"] = tensors["mtp_fusion.gate2"] = tensors.at("mtp_fusion.gate");
+    tensors["logit_correction.down_proj.weight"] = {0, 128 * 3072 * 2, {128, 3072}};
+    tensors["logit_correction.out_proj.weight"] = {0, 120832 * 128 * 2, {120832, 128}};
+    tensors["logit_correction.slot_scale"] = {0, 14, {7}};
+    tensors["confidence_head.proj.weight"] = {0, 6400, {1, 3200}};
+    const std::string extra = "\"logit_correction_rank\":128,\"vocab_size\":120832,";
+    DflyPack p;
+    std::string err;
+    CHECK(parse(meta_text(tensors, extra), p, err));
+    CHECK(dfly_check_shapes(p.tensors, p.dims, err));
+    CHECK(p.dims.max_drafts() == 7 && p.dims.query_rows(7) == 7 && dfly_specs(p.dims).size() == 91);
+    int q4_count = 0;
+    for (const auto& s : dfly_specs(p.dims)) {   // rounded as DFly2's: the attention's gate and output and the MLP to Q4_0
+        q4_count += s.q4;
+        if (s.name == "0.mlp.down_proj.weight" || s.name == "0.self_attn.o_proj.weight") CHECK(s.q4 && !s.q8);
+        if (s.name == "0.self_attn.q_a_proj.weight" || s.name == "logit_correction.out_proj.weight") CHECK(s.q8 && !s.q4);
+    }
+    CHECK(q4_count == 5 * p.dims.layers);
+    CHECK(!parse(meta_text(tensors, "\"logit_correction_rank\":64,\"vocab_size\":120832,"), p, err));
+    CHECK(parse(meta_text(tensors), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
+    for (const char* name : {"mtp_fusion.gate2", "logit_correction.slot_scale", "confidence_head.proj.weight",
+                             "logit_correction.out_proj.weight"}) {
+        CHECK(parse(meta_text(tensors, extra), p, err));
+        p.tensors[name].shape.back()--;
+        CHECK(!dfly_check_shapes(p.tensors, p.dims, err));
+    }
+}
+
 void test_pack_record() {
     const auto tensors = real_tensors(5);
     DflyPack p;
@@ -123,12 +161,21 @@ void test_pack_record() {
     uint64_t bytes = 0;
     for (const DflySpec& s : dfly_specs(p.dims)) bytes += s.elems() * 2;
     CHECK(dfly_specs(p.dims).size() == 87);
+    int q4_count = 0;
+    for (const auto& s : dfly_specs(p.dims)) q4_count += s.q4;
+    CHECK(q4_count == 5 * p.dims.layers);
     CHECK(bytes > 1'680'000'000ull && bytes < 1'700'000'000ull);
 
     // absent, a wrong shape, a missing tensor, a window of the context, a layer count that disagrees: refused or not present
     CHECK(parse("null", p, err) && !p.present);
     auto bad = tensors;
     bad["3.mlp.up_proj.weight"].shape = {9216, 3071};
+    CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
+    bad = tensors;
+    bad["0.self_attn.linear_gate.weight"].shape = {100, 3072};   // not a multiple of 256
+    CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
+    bad = tensors;
+    bad["final_norm.weight"].shape = {0};
     CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
     bad = tensors;
     bad.erase("mtp_fusion.gate");
@@ -140,6 +187,22 @@ void test_pack_record() {
     s = meta_text(tensors);
     s.replace(s.find("\"dtype\":\"BF16\""), 14, "\"dtype\":\"F32\"");
     CHECK(!parse(s, p, err));
+}
+
+void test_draft_count() {
+    DflyDims d;
+    for (int rank : {0, 128}) {
+        d.lc_rank = rank;
+        const int limit = rank ? 7 : 5;
+        CHECK(d.draft_count(8, 0, 64) == limit);
+        CHECK(d.draft_count(0, 0, 64) == 0);
+        CHECK(d.draft_count(8, 64, 64) == 0);
+        CHECK(d.draft_count(8, 63, 64) == 0);
+        CHECK(d.draft_count(1, 62, 64) == 1);
+        CHECK(d.draft_count(2, 60, 64) == 2);
+        CHECK(d.draft_count(8, 60, 64) == 3);
+        CHECK(d.draft_count(8, 63 - limit, 64) == limit);
+    }
 }
 
 void test_source_row() {
@@ -191,31 +254,46 @@ void test_draft_loop() {
 }
 
 void test_flags() {
-    program::CommonOptions o;
-    char a0[] = "x", a1[] = "--spec", a2[] = "4", a3[] = "--spec-oracle", a4[] = "t.txt", a5[] = "--draft-log", a6[] = "d.log",
-         a7[] = "--diag-teacher", a8[] = "--unknown";
-    char* argv[] = {a0, a1, a2, a3, a4, a5, a6, a7, a8};
-    int i = 1;
-    model::FlagArgs args(9, argv, i);
-    CHECK(dfly_parse_flag("--spec", args, o) && o.spec == 4 && o.spec_given && i == 2);
-    i = 3;
-    CHECK(dfly_parse_flag("--spec-oracle", args, o) && o.spec_oracle == "t.txt");
-    i = 5;
-    CHECK(dfly_parse_flag("--draft-log", args, o));
-    CHECK(dfly_parse_flag("--diag-teacher", args, o) && o.diag_teacher);
-    CHECK(!dfly_parse_flag("--unknown", args, o));
-    // no pack: a given --spec without an oracle is dropped, none stays 0
+    core::fixture::TempDir dir;
+    const auto current = core::fixture::write_model(dir.path / "hy41.basalt",
+        {{"meta", R"({"dfly2":{"logit_correction_rank":128}})"}, {"dfly", "weights"}});
+    const auto original = core::fixture::write_model(dir.path / "hy4.basalt",
+        {{"meta", R"({"dfly2":{"layers":5}})"}, {"dfly", "weights"}});
+    const auto target = core::fixture::write_model(dir.path / "target.basalt", {{"meta", "{}"}});
+    const auto window = [](const std::string& path, int lookup, int spec = -1) {
+        program::CommonOptions o;
+        o.model = path;
+        o.suffix_draft = lookup;
+        if (spec >= 0) { o.spec_given = true; o.spec = spec; }
+        dfly_finish_flags(o);
+        return o.spec;
+    };
+    CHECK(window(current, 0) == 8);
+    CHECK(window(original, 0) == 6);
+    CHECK(window(target, 0) == 0);
+    CHECK(window(current, 1) == 8);
+    CHECK(window(original, 1) == 8);
+    CHECK(window(current, 0, 4) == 4);
+    CHECK(window(current, 0, 0) == 0);
+
+    // no pack: with --suffix-draft 0 a given --spec without an oracle is dropped, none stays 0; with prompt lookup on it opens at kDflyMaxWindow
     program::CommonOptions p;
     p.spec = 6;
     p.spec_given = true;
+    p.suffix_draft = 0;
     dfly_finish_flags(p);
     CHECK(p.spec == 0);
     program::CommonOptions q;
+    q.suffix_draft = 0;
     dfly_finish_flags(q);
     CHECK(q.spec == 0);
+    program::CommonOptions s;
+    dfly_finish_flags(s);
+    CHECK(s.spec == kDflyMaxWindow);
     program::CommonOptions r;
     r.spec = 6;
     r.spec_given = true;
+    r.suffix_draft = 0;
     r.spec_oracle = "t.txt";
     dfly_finish_flags(r);
     CHECK(r.spec == 6);
@@ -341,10 +419,81 @@ void test_exact_verify() {
     CHECK(offered > 1000 && accepted > 100 && accepted < offered);   // the windows really held drafts, some right, some wrong
 }
 
+void test_engram_bounds() {
+    EngramInfo en;
+    en.present = true;
+    en.n_gram = 3;
+    en.n_head = 2;
+    en.pad_token_id = 0;
+    en.token_map = {1, 2, 3, 4};
+    en.mult = {3, 5, 7};
+    en.primes = {11, 13, 17, 19};
+    en.offsets = {0, 100, 200, 300};
+    uint32_t ids[4] = {};
+    float valid = 0.f;
+    engram_ids(en, 0, 2, 1, 3, 5, false, ids, valid);
+    CHECK(valid == 1.f);
+    CHECK(ids[0] < 11 && ids[1] >= 100 && ids[1] < 113 && ids[2] >= 200 && ids[2] < 217 && ids[3] >= 300 && ids[3] < 319);
+
+    // n_gram > 3 must not read past prev[2] / toks[4]
+    EngramInfo bad_gram = en;
+    bad_gram.n_gram = 4;
+    bad_gram.mult = {3, 5, 7, 11};
+    bad_gram.primes = {11, 13, 17, 19, 23, 29};
+    bad_gram.offsets = {0, 100, 200, 300, 400, 500};
+    valid = 1.f;
+    uint32_t ids6[6] = {};
+    engram_ids(bad_gram, 0, 2, 1, 3, 5, false, ids6, valid);
+    CHECK(valid == 0.f);
+
+    // n_gram < 2, n_head <= 0, and negative or out-of-range layer index must fail safely
+    EngramInfo small_gram = en;
+    small_gram.n_gram = 1;
+    valid = 1.f;
+    engram_ids(small_gram, 0, 2, 1, 3, 5, false, ids, valid);
+    CHECK(valid == 0.f);
+
+    EngramInfo zero_head = en;
+    zero_head.n_head = 0;
+    valid = 1.f;
+    engram_ids(zero_head, 0, 2, 1, 3, 5, false, ids, valid);
+    CHECK(valid == 0.f);
+
+    valid = 1.f;
+    engram_ids(en, -1, 2, 1, 3, 5, false, ids, valid);
+    CHECK(valid == 0.f);
+
+    valid = 1.f;
+    engram_ids(en, 1, 2, 1, 3, 5, false, ids, valid);
+    CHECK(valid == 0.f);
+
+    // zero prime must not divide by zero
+    EngramInfo zero_prime = en;
+    zero_prime.primes[1] = 0;
+    valid = 0.f;
+    engram_ids(zero_prime, 0, 2, 1, 3, 5, false, ids, valid);
+    CHECK(valid == 1.f && ids[1] == 100);
+
+    // out-of-range pad_token_id (positive or negative) must not read OOB
+    EngramInfo bad_pad = en;
+    bad_pad.pad_token_id = 999;
+    valid = 0.f;
+    engram_ids(bad_pad, 0, 2, 1, 3, 0, false, ids, valid);
+    CHECK(valid == 1.f);
+
+    bad_pad.pad_token_id = -1;
+    valid = 0.f;
+    engram_ids(bad_pad, 0, 2, 1, 3, 0, false, ids, valid);
+    CHECK(valid == 1.f);
+}
+
 }  // namespace
 
 int main() {
     test_pack_record();
+    test_logit_correction_record();
+    test_engram_bounds();
+    test_draft_count();
     test_source_row();
     test_draft_loop();
     test_flags();

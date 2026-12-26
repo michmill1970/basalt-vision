@@ -20,6 +20,8 @@
 #include <cuda_runtime.h>
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -29,20 +31,19 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/staged_copy.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/core/weights.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 
-#include "basalt/program/multi_gpu_plan.hpp"   // PsPrice
 
 namespace basalt::models::qwen4exp::engine_local {
 
 // Spare RAM places for a saturated adaptation round.
 inline constexpr int kSatBoost = 4;
 
-/// One candidate split price: the plan's cost, the prompt chunk and the head chunk it was measured with, and when the
-/// part is not priced (chunk 0) why not.
-struct SplitPricing {
-    basalt::program::PsPrice price;
+/// How a prompt part is read across the cards: the chunk and the head chunk, or chunk 0 and why it is read on the main card
+/// (empty when it is one chunk).
+struct SplitPart {
     int64_t chunk = 0, head = 0;
     std::string why;
 };
@@ -121,8 +122,6 @@ struct Drive {
     basalt::core::ExpertDispatch d;
     double cpu_ms = 0;
     int64_t calls = 0;
-    /// The routing trace: written once per layer from the calling thread, so it needs no lock.
-    std::FILE* routing = nullptr;
 };
 /// Layer split: every verify stage shares one Drive (its counters, usage and failure flags); the GPU plan, the expert
 /// cache and the PCIe share the pool uses for a layer are those of the stage that runs it.
@@ -138,7 +137,19 @@ struct SplitDrive {
 };
 struct SlotDelete {
     bool own = true;
-    void operator()(basalt::core::SessionState* p) const { if (own) delete p; }
+    int dev = -1;
+    void* buf = nullptr;
+    basalt::core::KvArena* arena = nullptr;   ///< a slot whose state is backed on demand: its range
+    void operator()(basalt::core::SessionState* p) const {
+        if (!own || p == nullptr) return;
+        const basalt::core::OnDevice on(dev);
+        basalt::core::session_release(*p);
+        delete[] p->qsa_states;
+        p->qsa_states = nullptr;
+        if (buf != nullptr) cudaFree(buf);
+        delete arena;
+        delete p;
+    }
 };
 using SlotSession = std::unique_ptr<basalt::core::SessionState, SlotDelete>;
 
@@ -148,6 +159,8 @@ struct GpuStage {
     double pcie_frac = 0.0;
     basalt::core::WeightTable wt;
     basalt::core::NativeDense dense;
+    void* i8 = nullptr;                                  ///< its layers' int8 projections (DenseI8)
+    void* i8_q8_1 = nullptr;                             ///< their decode activation scratch
     basalt::core::NativeHead head;
     basalt::core::SessionState ss;
     cudaStream_t stream = nullptr;
@@ -156,11 +169,65 @@ struct GpuStage {
     int32_t* d_res = nullptr;                            ///< the residency table on its device
     basalt::core::Verifier ver;
     basalt::core::Verifier ver_b;                        ///< the second chain's verifier (pipelined windows)
+    uint64_t window_arena_planned = 0;                   ///< verify device arena bytes this stage's cache was sized for
     basalt::prefill::Prefill sp;
     cudaStream_t adapt_stream = nullptr;
     cudaEvent_t adapt_ev = nullptr;
     bool adapt_live = false;                             ///< swaps of this request are in flight on it
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
+};
+
+/// 2-GPU Tensor Parallelism peer (Rank 1 on GPU 1, paired with Rank 0 on GPU 0).
+/// Keeps `stages` empty so layer-split, peer, and 1-GPU paths stay untouched.
+struct TpPeer {
+    bool active = false;
+    int dev = 1;
+    basalt::core::ModelGeometry g_full;                  ///< unsharded model geometry (before TP=2 sharding)
+    basalt::core::WeightTable wt;
+    void* arena = nullptr;
+    void* shard_buf0 = nullptr;                          ///< Rank 0 D2D-sliced GDN arena weights
+    void* shard_buf1 = nullptr;                          ///< Rank 1 D2D-sliced GDN arena weights
+    basalt::core::NativeDense dense;
+    void* i8 = nullptr;                                  ///< Rank 1 TP-sharded dense_i8 block
+    void* i8_q8_1 = nullptr;                             ///< Rank 1 decode activation scratch
+    basalt::core::SessionState ss;
+    void* sbuf = nullptr;
+    cudaStream_t stream = nullptr;
+    basalt::core::ExpertCache cache;
+    std::vector<std::pair<int32_t, int32_t>> profile;    ///< Rank 1's 50% snake-interleaved experts
+    std::vector<int32_t> host_res;                       ///< Rank 1 residency [n_layers * n_expert]
+    int32_t* d_res = nullptr;                            ///< Rank 1 device residency
+    basalt::core::Verifier ver;
+    basalt::prefill::Prefill sp;
+    // LM Head split: Rank 0 owns [0, head_r0), Rank 1 owns [head_r0, n_vocab)
+    void* head_w = nullptr;                              ///< Rank 1 head_i8 slice [head_r1][n_embd] + scales
+    float* head_logits = nullptr;                        ///< Rank 1 local logits [max_T * head_r1]
+    float* head_xfer = nullptr;                          ///< TpLink::Host: rank 1's logits rows for rank 0, mapped pinned [max_T * head_r1]
+    int head_r0 = 0;                                     ///< Rank 0 rows (multiple of 128)
+    int head_r1 = 0;                                     ///< Rank 1 rows (n_vocab - head_r0, multiple of 128)
+    // PLE on Rank 1
+    std::vector<float> ple_emb_host;
+    float* ple_emb_dev = nullptr;
+    float* ple_scratch = nullptr;
+    int32_t* mrope = nullptr;
+    // All-Reduce sync handles (rank 0 and rank 1) over `link`
+    basalt::kernels::TpLink link = basalt::kernels::TpLink::P2P;
+    basalt::kernels::TpSync dec_sync[2];
+    basalt::kernels::TpSync pf_sync[2];
+    bool sync_ready = false;
+    // Rank 1 batch slot sessions (parallel to bslot_ss[0])
+    std::vector<SlotSession> bslot_ss;
+    // Persistent worker thread for Rank 1 prefill
+    JobRunner pf_runner;
+
+    ~TpPeer() {
+        if (sync_ready) {
+            basalt::kernels::tp_sync_free(dec_sync);
+            basalt::kernels::tp_sync_free(pf_sync);
+            sync_ready = false;
+        }
+        if (head_xfer != nullptr) cudaFreeHost(head_xfer);
+    }
 };
 /// One stage of a prompt-time layer split over the expert tier cards: for a long prompt the main card reads layers
 /// [0, b1) of every chunk and hands the chunk on, each tier card's stage reads the next block of layers of it while the
@@ -171,15 +238,15 @@ struct PromptStage {
     int dev = -1;
     size_t tier_at = 0;                   ///< its tier among the expert tiers (0: the first)
     basalt::core::PeerExperts* tier = nullptr;
-    double mem_gbps = 0, link_gbps = 0;   ///< its card's memory bandwidth and probed host->device link
+    double link_gbps = 0;                 ///< its card's probed host->device link
     int64_t lo = 0, hi = 0;               ///< its weights cover layers [lo, hi); a read runs a range inside them
     int64_t l0 = 0, l1 = 0;               ///< the layers of the read in progress
     std::set<std::string> skip;           ///< the tensors outside its layers
     uint64_t pool = 0;                    ///< its arena's bytes
     basalt::core::WeightTable wt;         ///< its rows point into the lent slots, where the image is copied
     basalt::core::NativeDense dense;      ///< its native projections' rows (in the image) and their scratch
-    uint8_t* image = nullptr;             ///< pinned: the weights' bytes, the arena then the native blocks
-    uint64_t arena_bytes = 0, image_bytes = 0;
+    uint8_t* image = nullptr;             ///< pinned: the weights' bytes, the arena, the int8 then the native blocks
+    uint64_t arena_bytes = 0, i8_bytes = 0, image_bytes = 0;
     basalt::core::SessionState ss;        ///< carved per prompt in the lent slots
     basalt::prefill::Prefill sp;
     cudaStream_t stream = nullptr;
@@ -199,6 +266,6 @@ void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t 
                       int64_t layer);
 
 // Shares the hottest profile pairs between the main and peer expert tiers.
-size_t peer_hot_share_order(std::vector<std::pair<int32_t, int32_t>>& profile, size_t& at, size_t& fill);
+size_t peer_hot_share_order(std::vector<std::pair<int32_t, int32_t>>& profile, double f, size_t& at, size_t& fill);
 
 }  // namespace basalt::models::qwen4exp::engine_local

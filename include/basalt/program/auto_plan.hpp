@@ -27,6 +27,7 @@ struct AutoGiven {
 struct AutoInputs {
     uint64_t ram_total = 0;               ///< bytes
     uint64_t ram_available = 0;           ///< bytes
+    uint64_t ram_physical = 0;            ///< bytes of free RAM where ram_available is bounded by the commit charge, else 0
     std::vector<uint64_t> vram_free;      ///< bytes per card, card 0 first
     bool peer = false;                    ///< a second card serves as the peer expert tier
     bool serve = false;                   ///< peer-exclusive needs the serving mode
@@ -34,6 +35,7 @@ struct AutoInputs {
     int worker_cores = 1;
     int p_cores = 0;
     int e_cores = 0;
+    int cpus = 0;                         ///< logical CPUs, SMT siblings included, 0 = not known
     bool hybrid = false;
     double cpu_quota = 0;                 ///< cgroup CPU quota in CPUs, 0 = none
     // Pack sizes in bytes.
@@ -54,6 +56,7 @@ struct AutoPlan {
     uint64_t resident_bytes = 0;          ///< the same in bytes, exact: what the RAM copy is sized by
     AutoAffinity pool_affinity = AutoAffinity::All;
     int pool_workers = 1;
+    int pool_workers_low = 0;             ///< with neither pool setting given: the count the pool measures against (kernels::cpu::PoolCount)
     AutoSource peer_exclusive_src = AutoSource::Auto;
     AutoSource resident_src = AutoSource::Auto;
     AutoSource pool_affinity_src = AutoSource::Auto;

@@ -86,6 +86,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "IQ4_XS";
     case 24:
         return "I8";
+    case 29:
+        return "IQ1_M";
     case 30:
         return "BF16";
     case 34:
@@ -104,6 +106,87 @@ inline const char* ggml_type_name(uint32_t t) {
         return "F8_E4M3";
     case 45:
         return "NVFP4_PLANES";
+    case 46:
+        return "MXFP8";
+    // EXL3 mul1 experts (kernels/cpu/exl3_cpu.hpp): 160 + 2 K
+    case 162:
+        return "EXL3_1";
+    case 163:
+        return "EXL3_1_5";
+    case 164:
+        return "EXL3_2";
+    case 165:
+        return "EXL3_2_5";
+    case 166:
+        return "EXL3_3";
+    case 167:
+        return "EXL3_3_5";
+    case 168:
+        return "EXL3_4";
+    case 170:
+        return "EXL3_5";
+    case 172:
+        return "EXL3_6";
+    case 174:
+        return "EXL3_7";
+    case 176:
+        return "EXL3_8";
+    // EXL3 n-gram rows (kernels/ngram.hpp): 180 + K
+    case 181:
+        return "EXL3R_1";
+    case 182:
+        return "EXL3R_2";
+    case 183:
+        return "EXL3R_3";
+    case 184:
+        return "EXL3R_4";
+    case 185:
+        return "EXL3R_5";
+    case 186:
+        return "EXL3R_6";
+    case 187:
+        return "EXL3R_7";
+    case 188:
+        return "EXL3R_8";
+    // STQ-Trellis PAIR1 experts (kernels/cpu/exl3_cpu.hpp): 192 + (n - 24) / 2 for n >= 24,
+    // 213 + (n - 16) / 2 for n < 24 (appended; 192 .. 212 unchanged)
+    case 213: return "STQ_P1_N16";
+    case 214: return "STQ_P1_N18";
+    case 215: return "STQ_P1_N20";
+    case 216: return "STQ_P1_N22";
+    case 192: return "STQ_P1_N24";
+    case 193: return "STQ_P1_N26";
+    case 194: return "STQ_P1_N28";
+    case 195: return "STQ_P1_N30";
+    case 196: return "STQ_P1_N32";
+    case 197: return "STQ_P1_N34";
+    case 198: return "STQ_P1_N36";
+    case 199: return "STQ_P1_N38";
+    case 200: return "STQ_P1_N40";
+    case 201: return "STQ_P1_N42";
+    case 202: return "STQ_P1_N44";
+    case 203: return "STQ_P1_N46";
+    case 204: return "STQ_P1_N48";
+    case 205: return "STQ_P1_N50";
+    case 206: return "STQ_P1_N52";
+    case 207: return "STQ_P1_N54";
+    case 208: return "STQ_P1_N56";
+    case 209: return "STQ_P1_N58";
+    case 210: return "STQ_P1_N60";
+    case 211: return "STQ_P1_N62";
+    case 212: return "STQ_P1_N64";
+    // STQ-Trellis PAIR1 W18 experts (kernels/cpu/exl3_cpu.hpp): 217 + (n - 44) / 2, n = 44 .. 64
+    case 217: return "STQ_P1_W18_N44";
+    case 218: return "STQ_P1_W18_N46";
+    case 219: return "STQ_P1_W18_N48";
+    case 220: return "STQ_P1_W18_N50";
+    case 221: return "STQ_P1_W18_N52";
+    case 222: return "STQ_P1_W18_N54";
+    case 223: return "STQ_P1_W18_N56";
+    case 224: return "STQ_P1_W18_N58";
+    case 225: return "STQ_P1_W18_N60";
+    case 226: return "STQ_P1_W18_N62";
+    case 227: return "STQ_P1_W18_N64";
     default:
         return "?";
     }
@@ -165,6 +248,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 210;
         return true;
+    case 15:   // Q8_K
+        elems = 256;
+        bytes = 292;
+        return true;
     case 16:
         elems = 256;
         bytes = 66;
@@ -176,6 +263,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 18:
         elems = 256;
         bytes = 98;
+        return true;
+    case 19:   // IQ1_S
+        elems = 256;
+        bytes = 50;
         return true;
     case 20:
         elems = 32;
@@ -201,6 +292,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 1;
         bytes = 1;
         return true;
+    case 39:   // MXFP4: 1 E8M0 scale + 16 packed E2M1 bytes per 32 values
+        elems = 32;
+        bytes = 17;
+        return true;
     case 40:   // NVFP4
         elems = 64;
         bytes = 36;
@@ -216,6 +311,14 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 45:   // NVFP4_PLANES: NVFP4 as a code plane then tiled scales (kernels/nvfp4_planes.hpp), 36 bytes per 64 values
         elems = 64;
         bytes = 36;
+        return true;
+    case 46:   // MXFP8: 128 values in four 32-value sub-blocks (4 UE8M0 scales + 128 E4M3 codes)
+        elems = 128;
+        bytes = 132;
+        return true;
+    case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + K-bit steps; 160 here, a tensor's own width in block_geometry(TensorInfo)
+        elems = 160;
+        bytes = 2 + 20 * (int) (t - 180);
         return true;
     default:
         return false;
@@ -235,13 +338,30 @@ struct TensorInfo {
     const char* type_name() const { return ggml_type_name(type); }
 };
 
+// A tensor's block geometry: its type's, except that an EXL3 n-gram row (types 181 .. 188) is one block of the tensor's
+// own row width ne0, a multiple of 16 and at most 65536: an fp16 scale and ne0 steps of K bits, 2 + ne0 K / 8 bytes.
+inline bool block_geometry(const TensorInfo& t, int& elems, int& bytes) {
+    if (t.type >= 181 && t.type <= 188 && !t.shape.empty()) {
+        const uint64_t ne0 = t.shape[0];
+        if (ne0 == 0 || ne0 % 16 != 0 || ne0 > 65536) return false;
+        elems = (int) ne0;
+        bytes = 2 + (int) (ne0 * (t.type - 180) / 8);
+        return true;
+    }
+    return block_geometry(t.type, elems, bytes);
+}
+
 // A bounds-checked cursor over the mmapped header region. Every read is checked, so a truncated or
 // corrupt file produces a precise error rather than a segfault.
 class Cursor {
 public:
     Cursor(const uint8_t* base, size_t size) : base_(base), size_(size) {}
     void need(size_t n) const {
-        if (pos_ + n > size_) throw std::runtime_error("GGUF: unexpected end of file in header");
+        if (n > size_ - pos_) throw std::runtime_error("GGUF: unexpected end of file in header");
+    }
+    void skip(uint64_t n) {
+        if (n > (uint64_t) (size_ - pos_)) throw std::runtime_error("GGUF: unexpected end of file in header");
+        pos_ += (size_t) n;
     }
     template <class T> T read() {
         need(sizeof(T));
@@ -252,9 +372,9 @@ public:
     }
     std::string str() {
         const uint64_t n = read<uint64_t>();
-        need((size_t)n);
-        std::string s(reinterpret_cast<const char*>(base_ + pos_), (size_t)n);
-        pos_ += (size_t)n;
+        if (n > (uint64_t) (size_ - pos_)) throw std::runtime_error("GGUF: unexpected end of file in header");
+        std::string s(reinterpret_cast<const char*>(base_ + pos_), (size_t) n);
+        pos_ += (size_t) n;
         return s;
     }
     size_t pos() const { return pos_; }
@@ -276,8 +396,50 @@ struct MetaValue {
     uint64_t count = 0;
     std::vector<MetaValue> items;
     bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
-    double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
+    double num() const {
+        if (type == MetaType::F32 || type == MetaType::F64) return f;
+        if (type == MetaType::I8 || type == MetaType::I16 || type == MetaType::I32 || type == MetaType::I64)
+            return (double) (int64_t) u;
+        return (double) u;
+    }
 };
+
+inline void skip_value(Cursor& c, MetaType t, int depth = 0) {
+    if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
+    switch (t) {
+    case MetaType::U8:
+    case MetaType::I8:
+    case MetaType::BOOL:
+        c.skip(1);
+        break;
+    case MetaType::U16:
+    case MetaType::I16:
+        c.skip(2);
+        break;
+    case MetaType::U32:
+    case MetaType::I32:
+    case MetaType::F32:
+        c.skip(4);
+        break;
+    case MetaType::U64:
+    case MetaType::I64:
+    case MetaType::F64:
+        c.skip(8);
+        break;
+    case MetaType::STRING:
+        c.skip(c.read<uint64_t>());
+        break;
+    case MetaType::ARRAY: {
+        const MetaType elem = (MetaType) c.read<uint32_t>();
+        const uint64_t count = c.read<uint64_t>();
+        if (count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
+        for (uint64_t i = 0; i < count; ++i) skip_value(c, elem, depth + 1);
+        break;
+    }
+    default:
+        throw std::runtime_error("GGUF: unknown metadata value type");
+    }
+}
 
 inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
@@ -329,8 +491,8 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
         if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
         v.items.reserve((size_t)std::min<uint64_t>(v.count, 64));
         for (uint64_t i = 0; i < v.count; ++i) {
-            MetaValue e = read_value(c, v.elem, depth + 1);
-            if (i < 64) v.items.push_back(std::move(e)); // keep a sample; the count is what matters
+            if (i < 64) v.items.push_back(read_value(c, v.elem, depth + 1)); // keep a sample; the count is what matters
+            else skip_value(c, v.elem, depth + 1);
         }
         break;
     }
@@ -342,10 +504,13 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
 
 // A GGUF-shaped view of a file that is not a GGUF: the metadata and the tensor directory come from elsewhere
 // (a .basalt model file's `meta` section) and every tensor offset is an absolute file offset.  Registered under the
-// file's path, so everything that opens `GgufFile(path)` reads the tensors in place from it.
+// file's path, so everything that opens `GgufFile(path)` reads the tensors in place from it.  A pack in parts is
+// registered under its first part's path, and `data_path` names the part whose bytes the offsets index (the one that
+// holds the `gguf` section).
 struct VirtualGguf {
     std::map<std::string, MetaValue> meta;
-    std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the file
+    std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the data file
+    std::string data_path;             // the file the offsets index; empty: the path it is registered under
 };
 
 inline std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_registry() {
@@ -404,7 +569,10 @@ private:
         // A read-only view: the pages are the cache manager's or page cache's, demand faulted, and nothing here writes
         // to them.
         std::string why;
-        auto m = platform::MappedFile::open_ro(path_, &why);
+        const auto& reg = gguf_virtual_registry();
+        const auto it = range_bytes_ ? reg.end() : reg.find(path_);
+        const bool is_virtual = it != reg.end();
+        auto m = platform::MappedFile::open_ro(is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_, &why);
         if (!m) throw std::runtime_error(why);
         map_ = std::move(*m);
         base_ = map_.data();
@@ -416,9 +584,7 @@ private:
             parse();
             return;
         }
-        const auto& reg = gguf_virtual_registry();
-        const auto it = reg.find(path_);
-        if (it != reg.end()) {
+        if (is_virtual) {
             virtual_ = true;
             meta_ = it->second->meta;
             tensors_ = it->second->tensors;
@@ -443,12 +609,16 @@ private:
             throw std::runtime_error("GGUF v" + std::to_string(version_) + ", this reader handles v3");
         const uint64_t n_tensors = c.read<uint64_t>();
         const uint64_t n_kv = c.read<uint64_t>();
+        if (n_kv > (size_ - c.pos()) / 13)
+            throw std::runtime_error("GGUF: unexpected end of file in metadata");
 
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = c.str();
             MetaType t = (MetaType)c.read<uint32_t>();
             meta_.emplace(std::move(key), read_value(c, t));
         }
+        if (n_tensors > (size_ - c.pos()) / 32)
+            throw std::runtime_error("GGUF: unexpected end of file in tensor directory");
         tensors_.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a
         // duplicate would silently win by position.  Refuse the file at open instead, naming both.
@@ -467,10 +637,18 @@ private:
             tensors_.push_back(std::move(t));
         }
         uint64_t align = 32;
-        if (const MetaValue* a = get("general.alignment"))
+        if (const MetaValue* a = get("general.alignment")) {
+            if (a->type == MetaType::I8 || a->type == MetaType::I16 || a->type == MetaType::I32 || a->type == MetaType::I64) {
+                if ((int64_t) a->u <= 0) throw std::runtime_error("GGUF: invalid general.alignment");
+            }
             if (a->u) align = a->u;
+        }
         alignment_ = align;
-        data_start_ = (c.pos() + align - 1) / align * align;
+        const uint64_t pos = c.pos();
+        const uint64_t rem = pos % align;
+        if (rem != 0 && align - rem > size_ - pos)
+            throw std::runtime_error("GGUF: data section starts past EOF");
+        data_start_ = rem == 0 ? pos : pos + (align - rem);
         if (data_start_ > size_) throw std::runtime_error("GGUF: data section starts past EOF");
     }
 
@@ -489,7 +667,7 @@ private:
 // blocks, or the count overflows.
 inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
     int be = 0, bb = 0;
-    if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
+    if (t.shape.empty() || !block_geometry(t, be, bb) || t.shape[0] % (uint64_t) be) return 0;
     uint64_t elements = 1;
     for (uint64_t d : t.shape) {
         if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d) return 0;

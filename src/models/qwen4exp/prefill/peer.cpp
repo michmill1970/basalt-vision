@@ -1,3 +1,6 @@
+#include "basalt/core/device.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "state.hpp"
 #include "layout.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -6,18 +9,35 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
-#include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
-#include <cmath>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
-#include <memory>
 
 namespace basalt::prefill {
 using namespace detail;
+
+namespace {
+
+// Nominal pinned host<->device DMA efficiency relative to raw NVML PCIe link line rate (matches load/helpers.cpp).
+constexpr double kNvmlCopyShare = 0.9;
+
+double device_mem_bw(int dev) {
+    int khz = 0, bits = 0;
+    if (cudaDeviceGetAttribute(&khz, cudaDevAttrMemoryClockRate, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&bits, cudaDevAttrGlobalMemoryBusWidth, dev) != cudaSuccess ||
+        khz <= 0 || bits <= 0) {
+        (void) cudaGetLastError();
+        return 0.0;
+    }
+    return 2.0 * (double) khz * 1e3 * ((double) bits / 8.0);
+}
+
+}  // namespace
 
 void Prefill::set_ring_peer(core::PeerExperts* peer) {
     impl_->ring_peer = peer != nullptr && peer->valid() ? peer : nullptr;
@@ -31,7 +51,9 @@ void Prefill::set_ring_remote(const int32_t* res, const core::ExpertCache* cache
 }
 
 void Prefill::set_peer_share(bool on) { impl_->peer_share = on; }
-int64_t Prefill::peer_routed_rows_max() const { return impl_->pp ? impl_->pp->T_max : 0; }
+int64_t Prefill::peer_split_defer_max() const {
+    return impl_->pp ? std::min<int64_t>(impl_->pp->T_max, kPeerSplitDeferMax) : 0;
+}
 
 void Prefill::set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
     if (layer_end < 0 && impl_->g != nullptr) layer_end = impl_->g->n_layers;   // after init: resolved here
@@ -44,19 +66,17 @@ void Prefill::set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
     }
 }
 
-// The peer card's prompt buffers for chunks of up to `Tp` tokens in groups of `G` rows: the shared transport's
-// dimensions, and (`tf` > 0) the FP4 share's own buffers, each from `take(bytes)`, in one place so that the tier's reserve
-// and the allocation count the same bytes.
-static PeerShare::Dims share_dims(int64_t Tp, int64_t G, int64_t tf, const MmqPlan& mp) {
+// The peer card's prompt buffers for routed-only chunks of up to `Tp` tokens in launches of up to `G` rows: the shared
+// transport's dimensions, in one place so that the tier's reserve and the allocation count the same bytes.
+static PeerShare::Dims share_dims(const core::ModelGeometry& g, int64_t Tp, int64_t G, const MmqPlan& mp) {
     PeerShare::Dims d;
-    d.n_embd = N;
-    d.n_ff = 640;
+    d.n_embd = g.n_embd;
+    d.n_ff = g.n_ff;
     d.group_bytes = peer_down_at(mp) + MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES;
-    d.act_bytes = mmq::q8_bytes(Tp, N);
-    if (tf > 0) d.act_bytes = std::max(d.act_bytes, peer_scales_at(Tp) + (size_t) Tp * 4);
+    d.act_bytes = mmq::q8_bytes(Tp, g.n_embd);
     d.max_tokens = (int) Tp;
-    d.max_rows = Tp * K;   // no row cap: only the row tables grow with it
-    d.n_expert = (int) NE;
+    d.max_rows = Tp * g.n_expert_used;   // no row cap: only the row tables grow with it
+    d.n_expert = (int) g.n_expert;
     d.launch_experts = MMQ_GROUP;
     d.launch_rows = G;
     // one group buffer, as many as its own gathers had: the group's gather follows the last group's products
@@ -64,96 +84,84 @@ static PeerShare::Dims share_dims(int64_t Tp, int64_t G, int64_t tf, const MmqPl
     d.bufs = 2;
     return d;
 }
-template <class Take>
-static void fp4_layout(PeerPrefill& pp, int64_t Tp, Take&& take) {
-    const int64_t Gr = pp.G;
-    pp.f_a4x = take(fp4::token_bytes(Tp, N));
-    pp.f_gsx = (float*) take((size_t) Tp * 4);
-    pp.f_h = (float*) take((size_t) Gr * 640 * 4);
-    pp.f_a4h = take(fp4::a4_bytes(Gr, 640, MMQ_GROUP));
-    pp.f_gsh = (float*) take(fp4::scale_count(Gr, MMQ_GROUP) * 4);
-    pp.f_toh = (int32_t*) take((size_t) 2 * (MMQ_GROUP + 1) * 4);
+
+// Every routed-only chunk below `kStreamAllMinPeer` can send a balanced share of peer-resident experts; capping
+// per-launch rows at `kPeerLaunchRowsMax` bounds peer scratch memory across all routed-only chunk sizes.
+static int64_t peer_tokens(int64_t chunk) {
+    return std::min<int64_t>(chunk, Prefill::kStreamAllMinPeer - 1);
 }
 
-static bool make_peer(core::PeerExperts* peer, int64_t T_max, int64_t tf, std::unique_ptr<PeerPrefill>& out,
-                      std::string& err) {
+static int64_t peer_launch_rows(int64_t Tp) {
+    return std::min<int64_t>(Tp, kPeerLaunchRowsMax);
+}
+
+Prefill::PeerMemory Prefill::peer_memory(const core::ModelGeometry& g, int64_t chunk) {
+    if (!mmq_plan().any || chunk <= 0) return {};
+    const int64_t Tp = peer_tokens(chunk);
+    const auto dims = share_dims(g, Tp, peer_launch_rows(Tp), mmq_plan());
+    const uint64_t host = PeerShare::host_bytes(dims);
+    const uint64_t mappings = core::pin_mapping_bytes(host);
+    return {PeerShare::main_bytes(dims) + mappings, PeerShare::peer_bytes(dims) + mappings, host};
+}
+
+bool Prefill::set_peer(core::PeerExperts* peer, std::string& err, PeerOptions opts) {
+    Impl& m = *impl_;
+    if (peer == nullptr || !peer->valid()) { m.pp.reset(); return true; }
+    if (!mmq_plan().any) {
+        m.pp.reset();
+        if (mmq_plan().mx8_any) return true;   // MXFP8 runs on CUDA0, reading peer/RAM blobs via staging
+        err = "prefill peer: needs the MMQ prompt path";
+        return false;
+    }
+    int prim = m.device;
+    if (prim < 0) cudaGetDevice(&prim);
+    const core::OnDevice od(prim);
+
     auto pp = std::make_unique<PeerPrefill>();
     pp->peer = peer;
-    pp->T_max = std::min<int64_t>(T_max, stream_all_min() - 1);
-    pp->T_fp4 = tf;
-    pp->G = pp->T_max;   // one expert never has more rows than the chunk has tokens
-    const int64_t Tp = std::max(pp->T_max, tf);   // the longest chunk the peer takes
-    pp->cap_rows = Tp * K;
-    int prim = 0;
-    cudaGetDevice(&prim);
+    pp->T_max = peer_tokens(m.T_max);
+    pp->G = peer_launch_rows(pp->T_max);
+    pp->cap_rows = pp->T_max * K;
     pp->dev = peer->device();
-    bool ok = true;
+    pp->share = std::make_unique<PeerShare>();
+    std::string e2;
+    const bool ok = pp->share->open(prim, pp->dev, share_dims(*m.g, pp->T_max, pp->G, mmq_plan()), e2);
     size_t fb = 0, tb = 0;
     {
-        const core::OnDevice od(pp->dev);
-        if (tf > 0)
-            fp4_layout(*pp, Tp, [&](size_t bytes) -> void* {
-                void* p = nullptr;
-                if (!ok || cudaMalloc(&p, bytes) != cudaSuccess) { ok = false; return nullptr; }
-                pp->owned.push_back(p);
-                return p;
-            });
-    }
-    if (ok) {
-        pp->share = std::make_unique<PeerShare>();
-        std::string e2;
-        ok = pp->share->open(prim, pp->dev, share_dims(Tp, pp->G, tf, mmq_plan()), e2);
-    }
-    {
-        const core::OnDevice od(pp->dev);
-        cudaMemGetInfo(&fb, &tb);
+        const core::OnDevice op(pp->dev);
+        basalt::core::gpu_mem_info(&fb, &tb);
     }
     if (!ok) {
         cudaGetLastError();
-        err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib or use --no-peer-prefill)";
+        err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib)";
         return false;
     }
-    basalt::log::info("basalt prefill", "peer GPU %d computes its experts' rows of each prompt chunk%s, with compact group "
-                         "buffers%s; %zu MiB left free on it", pp->dev,
-                 (" up to " + std::to_string(Tp) + " tokens" +
-                  (tf > 0 ? " (a streamed one with the primary's FP4 kernels)" : "")).c_str(),
-                 "", fb >> 20);
-    out = std::move(pp);
-    return true;
-}
 
-uint64_t Prefill::peer_bytes(int64_t chunk, bool streamed_share) {
-    if (!mmq_plan().any) return 0;
-    PeerPrefill pp;
-    pp.T_max = std::min<int64_t>(chunk, streamed_share ? stream_all_min() - 1 : kPeerSlowRows);
-    pp.G = pp.T_max;
-    const int64_t t_fp4 = !streamed_share || !fp4_every_layer() || fused_ring() || stream_all_min() < FP4_MIN_TOKENS
-                              ? 0 : std::min<int64_t>(chunk, kPeerFp4Tokens);
-    const int64_t tf = t_fp4 >= stream_all_min() ? t_fp4 : 0;
-    const int64_t Tp = std::max(pp.T_max, tf);
-    uint64_t sum = PeerShare::peer_bytes(share_dims(Tp, pp.G, tf, mmq_plan()));
-    if (tf > 0) fp4_layout(pp, Tp, [&](size_t bytes) -> void* { sum += (bytes + 255) & ~size_t(255); return nullptr; });
-    return sum;
-}
+    const core::DeviceRates r0 = core::device_rates(prim);
+    const core::DeviceRates r1 = core::device_rates(pp->dev);
+    const double link0 = (opts.measured_links && opts.main_link_gbps > 0.0) ? opts.main_link_gbps * 1e9
+                                                                            : r0.link_bytes * kNvmlCopyShare;
+    const double link1 = (opts.measured_links && opts.peer_link_gbps > 0.0) ? opts.peer_link_gbps * 1e9
+                                                                            : r1.link_bytes * kNvmlCopyShare;
+    int peer_major = 0;
+    const bool peer_no_fp4 =
+        cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, pp->dev) == cudaSuccess &&
+        peer_major < 10;
+    const uint64_t blob0 = (uint64_t) basalt::kernels::cpu::expert_layout().max_blob;
+    pp->rates = analytical_peer_rates(link0, r0.sm_hz, device_mem_bw(prim),
+                                      link1, r1.sm_hz, device_mem_bw(pp->dev),
+                                      fp4_pack(), peer_no_fp4, N, FF, blob0);
 
-bool Prefill::set_peer(core::PeerExperts* peer, bool streamed_share, std::string& err) {
-    Impl& m = *impl_;
-    if (peer == nullptr || !peer->valid()) { m.pp.reset(); return true; }
-    // The peer takes the rows of the routed-only chunks (below stream_all_min()): the activations and
-    // result rows cross through host staging (cudaMemcpyPeerAsync) and the streamed ring stays off.  It also takes
-    // those of a streamed chunk of up to kPeerFp4Tokens (PeerPrefill::T_fp4) where those buffers fit too.
-    if (!mmq_plan().any) { err = "prefill peer: needs the MMQ prompt path"; return false; }
-    const int64_t t_fp4 = !streamed_share || !fp4_every_layer() || fused_ring() || stream_all_min() < FP4_MIN_TOKENS
-                              ? 0 : std::min<int64_t>(m.T_max, kPeerFp4Tokens);
-    std::unique_ptr<PeerPrefill> pp;
-    const int64_t t_routed = streamed_share ? m.T_max : std::min<int64_t>(m.T_max, kPeerSlowRows);
-    bool ok = make_peer(peer, t_routed, t_fp4 >= stream_all_min() ? t_fp4 : 0, pp, err);
-    if (!ok && t_fp4 >= stream_all_min()) {   // the routed-only chunks alone
-        pp.reset();
-        err.clear();
-        ok = make_peer(peer, t_routed, 0, pp, err);
-    }
-    if (!ok) return false;
+    basalt::log::info("basalt prefill",
+                      "peer balance (links %.1f/%.1f GB/s; peer mmq %.1f us + %.2f us/row; "
+                      "main fp4 %.1f us + %.2f us/row; main mmq %.1f us + %.2f us/row)",
+                      pp->rates.link0 * 1e-9, pp->rates.link1 * 1e-9,
+                      pp->rates.peer_mmq_a * 1e6, pp->rates.peer_mmq_b * 1e6,
+                      pp->rates.main_fp4_a * 1e6, pp->rates.main_fp4_b * 1e6,
+                      pp->rates.main_mmq_a * 1e6, pp->rates.main_mmq_b * 1e6);
+    basalt::log::info("basalt prefill", "peer GPU %d computes balanced experts' rows of routed chunks up to %lld tokens "
+                      "(launch_rows %lld), with compact group buffers; %zu MiB left free on it",
+                      pp->dev, (long long) pp->T_max, (long long) pp->G, fb >> 20);
     m.pp = std::move(pp);
     return true;
 }
